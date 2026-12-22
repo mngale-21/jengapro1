@@ -1,0 +1,34 @@
+model EmailDelivery {
+  id String @id @default(uuid()) @db.Uuid
+  companyId String? @db.Uuid
+  company Company? @relation(fields:[companyId], references:[id])
+  userId String @db.Uuid
+  user User @relation(fields:[userId], references:[id])
+  recipient String
+  kind String
+  subject String
+  status String
+  failureReason String?
+  referenceId String? @db.Uuid
+  attempts Int @default(0)
+  acceptedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([companyId,createdAt])
+  @@index([status,updatedAt])
+}
+
+model Notification {
+  id String @id @default(uuid()) @db.Uuid
+  companyId String @db.Uuid
+  membershipId String @db.Uuid
+  member Membership @relation(fields:[companyId,membershipId],references:[companyId,id])
+  kind String
+  title String
+  projectId String? @db.Uuid
+  siteId String? @db.Uuid
+  createdAt DateTime @default(now())
+  readAt DateTime?
+  @@index([companyId,membershipId,createdAt])
+}

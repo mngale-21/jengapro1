@@ -1,0 +1,29 @@
+name: Local P0 checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.18.0'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-fund
+      - run: echo "PG_BIN=$(pg_config --bindir)" >> "$GITHUB_ENV"
+      - run: npm run db:setup
+      - run: npm run db:seed
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: |
+          npm start &
+          curl --fail --retry 20 --retry-connrefused --retry-delay 2 http://localhost:3000/healthz
+          npm run test:e2e
+      - run: npm run db:restore-check

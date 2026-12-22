@@ -1,0 +1,53 @@
+model Task {
+  id            String @id @default(uuid()) @db.Uuid
+  companyId     String @db.Uuid
+  projectId     String @db.Uuid
+  workPackageId String @db.Uuid
+  assigneeId    String @db.Uuid
+  createdBy     String @db.Uuid
+  title         String
+  description   String
+  priority      String
+  plannedStart  DateTime @db.Date
+  dueDate       DateTime @db.Date
+  progress      Int @default(0)
+  status        String @default("TODO")
+  version       Int @default(1)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  workPackage   WorkPackage @relation(fields:[companyId,projectId,workPackageId], references:[companyId,projectId,id], onUpdate:Restrict)
+  assignee      Membership @relation(fields:[companyId,assigneeId], references:[companyId,id], onUpdate:Restrict)
+  comments      TaskComment[]
+  dependencies  TaskDependency[] @relation("Dependent")
+  successors    TaskDependency[] @relation("Predecessor")
+
+  @@unique([companyId,projectId,id])
+  @@index([companyId,projectId,status,dueDate])
+  @@index([companyId,assigneeId,status])
+}
+
+model TaskDependency {
+  companyId String @db.Uuid
+  projectId String @db.Uuid
+  taskId String @db.Uuid
+  predecessorId String @db.Uuid
+  task Task @relation("Dependent",fields:[companyId,projectId,taskId],references:[companyId,projectId,id],onUpdate:Restrict)
+  predecessor Task @relation("Predecessor",fields:[companyId,projectId,predecessorId],references:[companyId,projectId,id],onUpdate:Restrict)
+
+  @@id([companyId,projectId,taskId,predecessorId])
+  @@index([companyId,projectId,predecessorId])
+}
+
+model TaskComment {
+  id String @id @default(uuid()) @db.Uuid
+  companyId String @db.Uuid
+  projectId String @db.Uuid
+  taskId String @db.Uuid
+  authorId String @db.Uuid
+  body String
+  action String
+  createdAt DateTime @default(now())
+  task Task @relation(fields:[companyId,projectId,taskId], references:[companyId,projectId,id],onUpdate:Restrict)
+
+  @@index([companyId,projectId,taskId,createdAt])
+}

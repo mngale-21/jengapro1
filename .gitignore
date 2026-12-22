@@ -1,0 +1,28 @@
+# Local environment files. Keep templates with placeholders.
+.env*
+!.env.example
+!.env.*.example
+
+# Dependencies, generated builds and test output
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+coverage/
+
+# Local files and logs
+uploads/
+logs/
+*.log
+*.log.*
+
+# Project-local database, credentials and browser artifacts
+.local/
+.wrangler/
+.dev.vars*
+*.secrets.json
+playwright-report/
+test-results/
+next-env.d.ts

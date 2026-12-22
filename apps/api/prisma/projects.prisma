@@ -1,0 +1,254 @@
+model Project {
+  id           String   @id @default(uuid()) @db.Uuid
+  companyId    String   @db.Uuid
+  code         String
+  name         String
+  clientRef    String   @default("")
+  location     String
+  plannedStart DateTime @db.Date
+  plannedEnd   DateTime @db.Date
+  currency     String   @default("TZS")
+  status       String   @default("DRAFT")
+  notes        String   @default("")
+  blockers     String   @default("")
+  baselineStatus String @default("DRAFT")
+  baselineSubmittedBy String? @db.Uuid
+  baselineSubmittedAt DateTime?
+  baselineDecidedBy String? @db.Uuid
+  baselineDecidedAt DateTime?
+  baselineNote String?
+  completionStatus String @default("OPEN")
+  completionRequestedBy String? @db.Uuid
+  completionRequestedAt DateTime?
+  completionNote String?
+  completionReviewedBy String? @db.Uuid
+  completionReviewedAt DateTime?
+  cancelReason String?
+  activatedAt  DateTime?
+  completedAt  DateTime?
+  version      Int      @default(1)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  sites        Site[]
+  workPackages WorkPackage[]
+  milestones   Milestone[]
+  budgets      BudgetRevision[]
+  files        Attachment[]
+
+  @@unique([companyId, id])
+  @@unique([companyId, code])
+  @@index([companyId, status, createdAt])
+}
+
+model Site {
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  projectId   String   @db.Uuid
+  name        String
+  location    String   @default("")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  project     Project  @relation(fields: [companyId, projectId], references: [companyId, id])
+  reports     DailyReport[]
+  budgetLines BudgetLine[]
+  proposals   PlanProposal[]
+  packages    WorkPackage[]
+  files       Attachment[]
+
+  @@unique([companyId, projectId, id])
+  @@unique([companyId, id])
+  @@unique([companyId, projectId, name])
+}
+
+model PlanProposal {
+  id            String @id @default(uuid()) @db.Uuid
+  companyId     String @db.Uuid
+  projectId     String @db.Uuid
+  siteId        String @db.Uuid
+  authorId      String @db.Uuid
+  name          String
+  description   String
+  unit          String
+  targetQty     Decimal @db.Decimal(18, 3)
+  requirements  String
+  estimatedCost Decimal @db.Decimal(18, 2)
+  status        String @default("SUBMITTED")
+  version       Int @default(1)
+  reviewedBy    String? @db.Uuid
+  reviewedAt    DateTime?
+  decisionNote  String?
+  createdAt     DateTime @default(now())
+  site          Site @relation(fields: [companyId, projectId, siteId], references: [companyId, projectId, id])
+  workPackages  WorkPackage[]
+
+  @@unique([companyId, projectId, id])
+  @@index([companyId, projectId, status])
+}
+
+model WorkPackage {
+  id              String   @id @default(uuid()) @db.Uuid
+  companyId       String   @db.Uuid
+  projectId       String   @db.Uuid
+  siteId          String?  @db.Uuid
+  proposalId      String?  @db.Uuid
+  name            String   @default("")
+  plannedStart    DateTime? @db.Date
+  description     String
+  ownerId         String   @db.Uuid
+  unit            String
+  targetQty       Decimal  @db.Decimal(18, 3)
+  weight          Decimal  @db.Decimal(5, 2)
+  dueDate         DateTime @db.Date
+  baselineVersion Int      @default(1)
+  version         Int      @default(1)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  project         Project  @relation(fields: [companyId, projectId], references: [companyId, id])
+  entries         ProgressEntry[]
+  site            Site? @relation(fields: [companyId, projectId, siteId], references: [companyId, projectId, id])
+  proposal        PlanProposal? @relation(fields: [companyId, projectId, proposalId], references: [companyId, projectId, id])
+  tasks Task[]
+
+  @@unique([companyId, projectId, proposalId])
+  @@unique([companyId, projectId, id])
+}
+
+model Milestone {
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  projectId   String   @db.Uuid
+  name        String
+  plannedDate DateTime @db.Date
+  startedDate DateTime? @db.Date
+  actualDate  DateTime? @db.Date
+  notes       String   @default("")
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  project     Project  @relation(fields: [companyId, projectId], references: [companyId, id])
+
+  @@index([companyId, projectId, plannedDate])
+}
+
+model BudgetRevision {
+  id           String   @id @default(uuid()) @db.Uuid
+  companyId    String   @db.Uuid
+  projectId    String   @db.Uuid
+  revision     Int
+  previousId   String?  @db.Uuid
+  status       String   @default("DRAFT")
+  reason       String
+  requesterId  String   @db.Uuid
+  submittedAt  DateTime?
+  reviewedBy   String?  @db.Uuid
+  reviewedAt   DateTime?
+  reviewNote   String?
+  reviewDecision String?
+  decidedBy    String?  @db.Uuid
+  decisionNote String?
+  decidedAt    DateTime?
+  version      Int      @default(1)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  project      Project  @relation(fields: [companyId, projectId], references: [companyId, id])
+  lines        BudgetLine[]
+
+  @@unique([companyId, projectId, revision])
+  @@unique([companyId, projectId, id])
+  @@index([companyId, projectId, status])
+}
+
+model BudgetLine {
+  purchases ProcurementRequest[]
+  id               String   @id @default(uuid()) @db.Uuid
+  companyId        String   @db.Uuid
+  projectId        String   @db.Uuid
+  siteId           String?  @db.Uuid
+  budgetRevisionId String   @db.Uuid
+  code             String
+  category         String
+  description      String @default("")
+  quantity         Decimal? @db.Decimal(18, 3)
+  unit             String?
+  unitCost         Decimal? @db.Decimal(18, 2)
+  evidenceId       String? @db.Uuid
+  amount           Decimal  @db.Decimal(18, 2)
+  createdAt        DateTime @default(now())
+  budget           BudgetRevision @relation(fields: [companyId, projectId, budgetRevisionId], references: [companyId, projectId, id])
+  site             Site?    @relation(fields: [companyId, projectId, siteId], references: [companyId, projectId, id])
+  evidence         Attachment? @relation(fields: [companyId, projectId, evidenceId], references: [companyId, projectId, id])
+
+  @@unique([companyId, projectId, id])
+  @@unique([companyId, projectId, budgetRevisionId, code])
+}
+
+model DailyReport {
+  id             String   @id @default(uuid()) @db.Uuid
+  companyId      String   @db.Uuid
+  projectId      String   @db.Uuid
+  siteId         String   @db.Uuid
+  reportDate     DateTime @db.Date
+  revision       Int
+  previousId     String?  @db.Uuid
+  status         String   @default("DRAFT")
+  authorId       String   @db.Uuid
+  weather        String   @default("")
+  workDone       String
+  materialsUsed  String @default("")
+  manpower       Int
+  safetyNotes    String   @default("")
+  blockers       String   @default("")
+  submittedAt    DateTime?
+  decidedAt      DateTime?
+  decidedBy      String?  @db.Uuid
+  decisionNote   String?
+  publishedAt    DateTime?
+  publishedBy    String?  @db.Uuid
+  supersededAt   DateTime?
+  version        Int      @default(1)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  entries        ProgressEntry[]
+  site           Site @relation(fields: [companyId, projectId, siteId], references: [companyId, projectId, id])
+
+  @@unique([companyId, projectId, id])
+  @@unique([companyId, siteId, reportDate, revision])
+  @@index([companyId, projectId, status, reportDate])
+}
+
+model ProgressEntry {
+  id            String  @id @default(uuid()) @db.Uuid
+  companyId     String  @db.Uuid
+  projectId     String  @db.Uuid
+  workPackageId String  @db.Uuid
+  dailyReportId String  @db.Uuid
+  qtyDelta      Decimal @db.Decimal(18, 3)
+  report        DailyReport @relation(fields: [companyId, projectId, dailyReportId], references: [companyId, projectId, id])
+  workPackage   WorkPackage @relation(fields: [companyId, projectId, workPackageId], references: [companyId, projectId, id])
+
+  @@unique([companyId, projectId, dailyReportId, workPackageId])
+}
+
+model Attachment {
+  quotations SupplierQuote[]
+  id          String   @id @default(uuid()) @db.Uuid
+  companyId   String   @db.Uuid
+  projectId   String   @db.Uuid
+  siteId      String?  @db.Uuid
+  uploadedBy  String   @db.Uuid
+  kind        String
+  targetId    String?  @db.Uuid
+  objectKey   String   @unique
+  budgetLines BudgetLine[]
+  mime        String
+  bytes       Int
+  checksum    String
+  state       String   @default("PENDING")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  project     Project  @relation(fields: [companyId, projectId], references: [companyId, id])
+  site        Site?    @relation(fields: [companyId, projectId, siteId], references: [companyId, projectId, id])
+
+  @@unique([companyId, projectId, id])
+  @@index([companyId, projectId, kind, targetId])
+}

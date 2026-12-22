@@ -1,0 +1,227 @@
+// State changes update the request. Posted cash movements live in FinanceEvent.
+model Expense {
+  procurement ProcurementRequest?
+  id           String   @id @default(uuid()) @db.Uuid
+  companyId    String   @db.Uuid
+  projectId    String   @db.Uuid
+  siteId       String   @db.Uuid
+  budgetLineId String   @db.Uuid
+  materialRequestId String? @db.Uuid
+  lineCode     String
+  category     String
+  payee        String
+  description  String
+  amount       Decimal  @db.Decimal(18, 2)
+  currency     String   @default("TZS")
+  date         DateTime @db.Date
+  evidenceId   String   @db.Uuid
+  createdBy    String   @db.Uuid
+  status       String   @default("DRAFT")
+  version      Int      @default(1)
+  revision     Int      @default(1)
+  previousId   String?  @unique @db.Uuid
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([companyId, projectId, id])
+  @@index([companyId, projectId, materialRequestId])
+  @@index([companyId, projectId, status, date])
+  @@index([companyId, siteId, status])
+}
+
+model ExpenseApproval {
+  id             String   @id @default(uuid()) @db.Uuid
+  companyId      String   @db.Uuid
+  projectId      String   @db.Uuid
+  expenseId      String   @unique @db.Uuid
+  revision       Int
+  actorId        String   @db.Uuid
+  decision       String
+  amount         Decimal  @db.Decimal(18, 2)
+  reason         String
+  budgetOverride String?
+  cashOverride   String?
+  createdAt      DateTime @default(now())
+
+  @@index([companyId, projectId, createdAt])
+}
+
+model Funding {
+  id         String   @id @default(uuid()) @db.Uuid
+  companyId  String   @db.Uuid
+  projectId  String   @db.Uuid
+  source     String
+  reference  String
+  amount     Decimal  @db.Decimal(18, 2)
+  currency   String   @default("TZS")
+  date       DateTime @db.Date
+  evidenceId String   @db.Uuid
+  createdBy  String   @db.Uuid
+  status     String   @default("DRAFT")
+  version    Int      @default(1)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([companyId, projectId, id])
+  @@unique([companyId, source, reference])
+  @@index([companyId, projectId, status, date])
+}
+
+// One positive amount per signed event kind. A reversal never rewrites the source.
+model FinanceEvent {
+  id           String   @id @default(uuid()) @db.Uuid
+  companyId    String   @db.Uuid
+  projectId    String   @db.Uuid
+  siteId       String?  @db.Uuid
+  expenseId    String?  @db.Uuid
+  fundingId    String?  @db.Uuid
+  lineCode     String?
+  kind         String
+  amount       Decimal  @db.Decimal(18, 2)
+  paymentRef   String?
+  method       String?
+  proofId      String?  @db.Uuid
+  reversalOfId String?  @unique @db.Uuid
+  reason       String?
+  actorId      String   @db.Uuid
+  postedAt     DateTime @default(now())
+
+  @@unique([companyId, projectId, id])
+  @@unique([companyId, expenseId, kind])
+  @@unique([companyId, fundingId, kind])
+  @@unique([companyId, paymentRef])
+  @@index([companyId, projectId, postedAt])
+}
+
+model Material {
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @db.Uuid
+  sku       String
+  name      String
+  category  String
+  unit      String
+  createdBy String   @db.Uuid
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, id])
+  @@unique([companyId, sku])
+}
+
+model Supplier {
+  quotes SupplierQuote[]
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @db.Uuid
+  name      String
+  contact   String
+  createdBy String   @db.Uuid
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, id])
+  @@unique([companyId, name])
+}
+
+// A technical authorization for one full issue. A linked purchase is optional.
+model MaterialRequest {
+  procurement ProcurementRequest?
+  @@unique([companyId,projectId,siteId,id])
+  id             String    @id @default(uuid()) @db.Uuid
+  companyId      String    @db.Uuid
+  projectId      String    @db.Uuid
+  siteId         String    @db.Uuid
+  materialId     String    @db.Uuid
+  workPackageId  String    @db.Uuid
+  quantity       Decimal   @db.Decimal(18, 3)
+  reason         String
+  createdBy      String    @db.Uuid
+  status         String    @default("SUBMITTED")
+  version        Int       @default(1)
+  decidedBy      String?   @db.Uuid
+  decisionReason String?
+  decidedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([companyId, projectId, id])
+  @@index([companyId, projectId, status, createdAt])
+  @@index([companyId, siteId, status])
+}
+
+model StockBalance {
+  id         String   @id @default(uuid()) @db.Uuid
+  companyId  String   @db.Uuid
+  projectId  String   @db.Uuid
+  siteId     String   @db.Uuid
+  materialId String   @db.Uuid
+  onHand     Decimal  @default(0) @db.Decimal(18, 3)
+  threshold  Decimal  @default(0) @db.Decimal(18, 3)
+  version    Int      @default(1)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([companyId, siteId, materialId])
+  @@index([companyId, projectId, materialId])
+}
+
+// POSTED rows are immutable. Quantity is positive except signed count adjustments.
+model Movement {
+  id             String    @id @default(uuid()) @db.Uuid
+  companyId      String    @db.Uuid
+  projectId      String    @db.Uuid
+  siteId         String    @db.Uuid
+  materialId     String    @db.Uuid
+  kind           String
+  quantity       Decimal   @db.Decimal(18, 3)
+  date           DateTime  @db.Date
+  supplierId     String?   @db.Uuid
+  unitCost       Decimal?  @db.Decimal(18, 2)
+  reference      String?
+  evidenceId     String?   @db.Uuid
+  workPackageId  String?   @db.Uuid
+  materialRequestId String? @db.Uuid
+  recipient      String?
+  reason         String?
+  issueId        String?   @db.Uuid
+  transferId     String?   @db.Uuid
+  counted        Decimal?  @db.Decimal(18, 3)
+  countedVersion Int?
+  correctionOfId String?   @db.Uuid
+  status         String    @default("DRAFT")
+  version        Int       @default(1)
+  createdBy      String    @db.Uuid
+  decidedBy      String?   @db.Uuid
+  decisionReason String?
+  decidedAt      DateTime?
+  postedBy       String?   @db.Uuid
+  postedAt       DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([companyId, projectId, id])
+  @@unique([companyId, transferId, kind])
+  @@unique([companyId, supplierId, reference])
+  @@index([companyId, projectId, status, date])
+  @@index([companyId, siteId, materialId, date])
+  @@index([companyId, issueId])
+  @@index([companyId, projectId, materialRequestId])
+}
+
+model Transfer {
+  id                String   @id @default(uuid()) @db.Uuid
+  companyId         String   @db.Uuid
+  projectId         String   @db.Uuid
+  sourceSiteId      String   @db.Uuid
+  destinationSiteId String   @db.Uuid
+  materialId        String   @db.Uuid
+  quantity          Decimal  @db.Decimal(18, 3)
+  reason            String
+  status            String   @default("DRAFT")
+  version           Int      @default(1)
+  createdBy         String   @db.Uuid
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([companyId, projectId, id])
+  @@index([companyId, projectId, status, createdAt])
+}

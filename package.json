@@ -1,0 +1,53 @@
+{
+  "name": "jengapro",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "npm@11.16.0",
+  "scripts": {
+    "dev": "node scripts/run.mjs dev",
+    "demo:build": "node scripts/build-demo.mjs",
+    "demo:test": "node scripts/check-demo.mjs",
+    "demo:serve": "node scripts/serve-demo.mjs",
+    "preview:setup": "node scripts/preview-setup.mjs",
+    "preview:smoke": "node scripts/check-preview.mjs",
+    "preview:web:build": "node scripts/build-preview.mjs",
+    "preview:api:build": "npm run preview:build --workspace=@jengapro/api",
+    "preview:test": "node --test deploy/cloudflare/worker.test.mjs && npm run preview:test --workspace=@jengapro/api",
+    "typecheck": "npm run typecheck --workspace=@jengapro/api && npm run typecheck --workspace=@jengapro/web",
+    "test": "npm test --workspace=@jengapro/api",
+    "build": "npm run build --workspace=@jengapro/api && npm run build --workspace=@jengapro/web",
+    "start": "node scripts/run.mjs start",
+    "lint": "biome lint apps/api/src apps/api/tests apps/api/seed.ts apps/api/activity.ts apps/api/scripts apps/web/app packages/contracts scripts e2e --diagnostic-level=warn --max-diagnostics=5",
+    "db:setup": "node scripts/postgres.mjs && npm run db:migrate",
+    "db:start": "node scripts/postgres.mjs",
+    "db:generate": "npm run db:generate --workspace=@jengapro/api",
+    "db:migrate": "npm run db:migrate --workspace=@jengapro/api",
+    "db:seed": "npm run db:seed --workspace=@jengapro/api",
+    "db:seed:admin": "npm run db:seed:admin --workspace=@jengapro/api",
+    "db:migrate:local": "npm run db:migrate:local --workspace=@jengapro/api",
+    "test:admin": "node scripts/check-admin.mjs",
+    "test:e2e": "playwright test",
+    "db:restore-check": "node scripts/restore-check.mjs",
+    "api:docs": "npm run docs --workspace=@jengapro/api"
+  },
+  "workspaces": [
+    "apps/web",
+    "apps/api",
+    "packages/contracts"
+  ],
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@playwright/test": "1.66.1",
+    "@axe-core/playwright": "4.14.1"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.6"
+    },
+    "exceljs": {
+      "unzipper": "0.12.5",
+      "uuid": "11.1.1",
+      "glob": "15.0.8"
+    }
+  }
+}
