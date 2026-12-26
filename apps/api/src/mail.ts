@@ -275,7 +275,8 @@ async function destination(row: EmailDelivery) {
   const id = row.referenceId;
   if (["SUBSCRIPTION", "PAYMENT_CONFIRMED", "PAYMENT_REVERSED"].includes(row.kind))
     return origin + "/app/subscription";
-  if (!id) return origin + "/login";
+  if (!id)
+    return ["INVITE", "OWNER_INVITE", "RESET"].includes(row.kind) ? null : origin + "/login";
   const reset = row.kind === "RESET";
   const raw = linkToken(reset ? "reset" : "invite", id);
   const where = {
@@ -309,11 +310,18 @@ async function deliver(row: EmailDelivery) {
   const url = await destination(row);
   if (!url) return failure("Expired or revoked link. Request a new link.", "EXPIRED");
   const subtitle = subjects[row.kind as Kind][1];
+  const invitation = row.kind === "INVITE" || row.kind === "OWNER_INVITE";
+  const action = invitation ? "Accept invitation · Kubali mwaliko" : "Open JengaPro · Fungua";
+  // The fallback is the same single-use proof as the link, never a second credential.
+  const code = invitation ? url.split(/[\/#]/).pop() : undefined;
+  const fallback = code
+    ? "If you see Welcome back, select I have an invitation and paste this private code. Ukiona Karibu tena, chagua Nina mwaliko na ubandike msimbo huu wa siri."
+    : "";
   const note =
     row.kind === "RESET"
       ? "Valid for 15 minutes. Ignore this message if you did not request it."
       : ["INVITE", "OWNER_INVITE"].includes(row.kind)
-        ? "Verify your email and activate your membership within 48 hours. Keep this link private. Thibitisha barua pepe ndani ya saa 48."
+        ? "New members create a password here. Existing members use their current password. Accept within 48 hours. Mwanatimu mpya atengeneze nenosiri hapa. Mwenye akaunti atumie nenosiri lake. Kubali ndani ya saa 48."
         : row.kind === "PAYMENT_CONFIRMED"
           ? "We have confirmed your payment. New owners should open the separate invitation first. Sign in to view your receipt. Risiti inapatikana kwenye ukurasa wa usajili."
           : ["SUBSCRIPTION", "PAYMENT_REVERSED"].includes(row.kind)
@@ -324,8 +332,8 @@ async function deliver(row: EmailDelivery) {
     const message = {
       to: row.recipient,
       subject,
-      text: [subject, subtitle, note, url].join("\n\n"),
-      html: `<div style="max-width:540px;margin:auto;padding:28px;font:16px/1.6 Arial;color:#13342e;border-top:6px solid #118161"><strong>JengaPro</strong><h2>${row.subject}</h2><p>${subtitle}</p><p>${note}</p><a style="background:#10604c;color:white;padding:12px 20px;display:inline-block;border-radius:8px" href="${url}">Open JengaPro · Fungua</a><p style="color:#667;font-size:12px">Evodi Technologies</p></div>`,
+      text: [subject, subtitle, note, url, fallback, code].filter(Boolean).join("\n\n"),
+      html: `<div style="max-width:540px;margin:auto;padding:28px;font:16px/1.6 Arial;color:#13342e;border-top:6px solid #118161"><strong>JengaPro</strong><h2>${row.subject}</h2><p>${subtitle}</p><p>${note}</p><a style="background:#10604c;color:white;padding:12px 20px;display:inline-block;border-radius:8px" href="${url}">${action}</a>${code ? `<p>${fallback}</p><code style="word-break:break-all">${code}</code>` : ""}<p style="color:#667;font-size:12px">Evodi Technologies</p></div>`,
     };
     if (config.transport !== "smtp") {
       const delivery = { id: row.id, message };
