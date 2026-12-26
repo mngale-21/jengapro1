@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mailConfig, resendRequest, smtpConfig, verifyMail } from "../src/mail.ts";
+import { gmailRequest, mailConfig, resendRequest, smtpConfig, verifyMail } from "../src/mail.ts";
 
 const origin = "https://preview.example.test";
 const local = { SMTP_HOST: "smtp.example.test", SMTP_USER: "sender@example.test", SMTP_PASS: "mock-only" };
@@ -16,6 +16,105 @@ const delivery = {
   id: "example",
   message: { to: "invitee@example.test", subject: "Invitation", text: "Example", html: "<p>Example</p>" },
 };
+
+const gmail = {
+  ...preview,
+  GMAIL_USER: "sender@example.test",
+  GMAIL_CLIENT_ID: "app.example.test",
+  GMAIL_CLIENT_SECRET: "mock-secret",
+  GMAIL_REFRESH_TOKEN: "mock-refresh",
+};
+const tokenUrl = "https://oauth2.googleapis.com/token";
+const token = { access_token: "mock-access", scope: "https://www.googleapis.com/auth/gmail.send" };
+function gmailConfig() {
+  const c = mailConfig(gmail, origin);
+  assert.ok(c?.transport === "gmail");
+  return c;
+}
+
+test("Gmail takes precedence and fails closed on partial settings or a mismatched application URL", () => {
+  for (const key of ["GMAIL_USER", "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN"])
+    assert.equal(mailConfig({ ...gmail, [key]: "" }, origin), null);
+  assert.equal(mailConfig({ ...gmail, GMAIL_USER: "bad\r\nBcc:other@example.test" }, origin), null);
+  assert.equal(mailConfig({ ...gmail, APP_URL: "https://other.example.test" }, origin), null);
+  assert.equal(mailConfig({ ...gmail, NODE_ENV: "test" }, origin), null);
+  assert.equal(gmailConfig().user, gmail.GMAIL_USER);
+});
+
+test("Gmail verification refreshes OAuth only and detects missing send permission", async () => {
+  const calls: string[] = [];
+  const result = await gmailRequest(gmailConfig(), async (url, init) => {
+    calls.push(String(url));
+    assert.equal(init?.method, "POST");
+    assert.equal(init.redirect, "error");
+    assert.equal(new URLSearchParams(String(init.body)).get("refresh_token"), gmail.GMAIL_REFRESH_TOKEN);
+    return Response.json(token);
+  });
+  assert.equal(result, null);
+  assert.deepEqual(calls, [tokenUrl]);
+  const error = await gmailRequest(gmailConfig(), async () => Response.json({ ...token, scope: "openid" }));
+  assert.match(error ?? "", /gmail.send/);
+});
+
+test("Gmail sends one base64url MIME message, preserving HTML, text and the private link", async () => {
+  const link = origin + "/invite#test-link";
+  const message = {
+    ...delivery.message,
+    subject: "JengaPro · Invitation",
+    text: link,
+    html: `<a href="${link}">Open</a>`,
+  };
+  const calls: string[] = [];
+  const result = await gmailRequest(
+    gmailConfig(),
+    async (url, init) => {
+      calls.push(String(url));
+      if (String(url) === tokenUrl) return Response.json(token);
+      assert.equal(init?.method, "POST");
+      assert.equal(init.redirect, "error");
+      assert.equal(new Headers(init.headers).get("Authorization"), "Bearer " + token.access_token);
+      const { raw } = JSON.parse(String(init.body));
+      assert.match(raw, /^[\w-]+$/);
+      const mime = Buffer.from(raw, "base64url").toString();
+      assert.ok(mime.includes("From: JengaPro <sender@example.test>"));
+      assert.ok(mime.includes("To: invitee@example.test"));
+      assert.match(mime, /multipart\/alternative/);
+      assert.match(mime, /text\/plain/);
+      assert.match(mime, /text\/html/);
+      assert.ok(mime.includes(link));
+      assert.ok(!mime.includes(gmail.GMAIL_REFRESH_TOKEN));
+      return Response.json({ id: "accepted" });
+    },
+    { ...delivery, message },
+  );
+  assert.equal(result, null);
+  assert.deepEqual(calls, [tokenUrl, "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"]);
+});
+
+test("Gmail failures are redacted and uncertain sends are never automatically repeated", async () => {
+  const rejected = await gmailRequest(
+    gmailConfig(),
+    async () => Response.json({ error: "invalid_grant", error_description: "private" }, { status: 400 }),
+    delivery,
+  );
+  assert.match(rejected ?? "", /expired or revoked/);
+  assert.ok(!rejected?.includes("private"));
+  for (const status of [200, 401, 403, 429, 503]) {
+    let sends = 0;
+    const error = await gmailRequest(
+      gmailConfig(),
+      async (url) => {
+        if (String(url) === tokenUrl) return Response.json(token);
+        sends++;
+        return Response.json({ error: { message: "private" } }, { status });
+      },
+      delivery,
+    );
+    assert.equal(sends, 1);
+    assert.ok(error && !error.includes("private"));
+    if (status === 503 || status === 200) assert.match(error, /uncertain/);
+  }
+});
 
 function config() {
   const c = mailConfig(preview, origin);

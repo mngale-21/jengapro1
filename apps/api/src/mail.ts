@@ -31,6 +31,12 @@ export function smtpConfig() {
   return mailConfig(process.env, origin);
 }
 
+function usesGmail(env: NodeJS.ProcessEnv) {
+  return [env.GMAIL_USER, env.GMAIL_CLIENT_ID, env.GMAIL_CLIENT_SECRET, env.GMAIL_REFRESH_TOKEN].some(
+    (value) => value?.trim(),
+  );
+}
+
 export function mailConfig(env: NodeJS.ProcessEnv, appOrigin: string) {
   if (env.NODE_ENV === "test") return null;
   const preview = env.JENGAPRO_TARGET === "preview";
@@ -45,6 +51,17 @@ export function mailConfig(env: NodeJS.ProcessEnv, appOrigin: string) {
       return null;
   } catch {
     return null;
+  }
+  // A partial Gmail setup must not route private links to a different provider.
+  if (usesGmail(env)) {
+    const user = env.GMAIL_USER?.trim();
+    const clientId = env.GMAIL_CLIENT_ID?.trim();
+    const clientSecret = env.GMAIL_CLIENT_SECRET?.trim();
+    const refreshToken = env.GMAIL_REFRESH_TOKEN?.trim();
+    if (!user || !z.email().safeParse(user).success || !clientId || !clientSecret || !refreshToken)
+      return null;
+    if (![clientId, clientSecret, refreshToken].every((value) => /^[!-~]+$/.test(value))) return null;
+    return { transport: "gmail" as const, user, clientId, clientSecret, refreshToken };
   }
   if (preview || env.RESEND_API_KEY?.trim() || env.RESEND_FROM?.trim()) {
     const key = env.RESEND_API_KEY?.trim();
@@ -100,8 +117,9 @@ export function linkToken(path: "invite" | "reset", id: string) {
 export function localLink(path: string, raw: string) {
   return origin + "/" + path + (testing ? "/" : "#") + raw;
 }
-export const configError =
-  process.env.JENGAPRO_TARGET === "preview" || process.env.RESEND_API_KEY || process.env.RESEND_FROM
+export const configError = usesGmail(process.env)
+  ? "Gmail API settings or application URL missing or invalid"
+  : process.env.JENGAPRO_TARGET === "preview" || process.env.RESEND_API_KEY || process.env.RESEND_FROM
     ? "Resend settings or application URL missing or invalid"
     : "SMTP settings or application URL missing or invalid";
 export async function enqueue(
@@ -129,6 +147,76 @@ export function reason(e: unknown) {
 }
 type ResendConfig = Extract<NonNullable<ReturnType<typeof mailConfig>>, { transport: "resend" }>;
 type Message = { to: string; subject: string; text: string; html: string };
+type GmailConfig = Extract<NonNullable<ReturnType<typeof mailConfig>>, { transport: "gmail" }>;
+
+// Verify OAuth without sending email. Only the sender's gmail.send permission is needed.
+export async function gmailRequest(
+  config: GmailConfig,
+  request: typeof fetch,
+  delivery?: { id: string; message: Message },
+) {
+  const uncertain = "Gmail delivery uncertain. Check Sent before retrying";
+  let failure = "Gmail OAuth verification failed";
+  try {
+    const auth = await request("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+      body: new URLSearchParams({
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+        refresh_token: config.refreshToken,
+        grant_type: "refresh_token",
+      }),
+    });
+    const token = await auth.json();
+    if (token?.error === "invalid_grant")
+      return "Gmail authorization expired or revoked. Renew the refresh token";
+    if (token?.error === "invalid_client") return "Gmail rejected the OAuth client ID or secret";
+    if (!auth.ok || typeof token?.access_token !== "string" || !token.access_token) return failure;
+    if (
+      typeof token.scope === "string" &&
+      !token.scope.split(" ").includes("https://www.googleapis.com/auth/gmail.send")
+    )
+      return "Authorize Gmail with the gmail.send scope";
+    if (!delivery) return null;
+
+    failure = "Gmail message preparation failed";
+    if (!z.email().safeParse(delivery.message.to).success) return "Invalid Gmail recipient";
+    // Nodemailer builds the UTF-8 MIME message in memory, without opening an SMTP socket.
+    const composer = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: "windows" });
+    const { message } = await composer.sendMail({
+      ...delivery.message,
+      from: { name: "JengaPro", address: config.user },
+      messageId: `<jengapro.${delivery.id}@${config.user.split("@")[1]}>`,
+      disableFileAccess: true,
+      disableUrlAccess: true,
+    });
+    if (!Buffer.isBuffer(message)) return failure;
+    failure = uncertain;
+    const response = await request("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+      headers: { Authorization: `Bearer ${token.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ raw: message.toString("base64url") }),
+    });
+    const result = await response.json().catch(() => null);
+    if (response.ok) return typeof result?.id === "string" && result.id ? null : uncertain;
+    const reason = result?.error?.errors?.[0]?.reason;
+    if (
+      response.status === 429 ||
+      ["rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded"].includes(reason)
+    )
+      return "Gmail sending limit reached. Retry later";
+    if (response.status === 401) return "Gmail authorization failed. Renew the refresh token";
+    if (response.status === 403) return "Gmail access denied. Check Gmail API and gmail.send permission";
+    return response.status >= 500 ? uncertain : `Gmail rejected request (HTTP ${response.status})`;
+  } catch {
+    // Never persist Google response bodies, credentials, recipient addresses or private links.
+    return failure;
+  }
+}
 
 // Never propagate provider response text, which may include an address or private link.
 export async function resendRequest(
@@ -171,8 +259,9 @@ export async function resendRequest(
 export async function verifyMail() {
   const config = smtpConfig();
   if (!config) return { ok: false, error: configError };
-  if (config.transport === "resend") {
-    const error = await resendRequest(config, fetch);
+  if (config.transport !== "smtp") {
+    const error =
+      config.transport === "gmail" ? await gmailRequest(config, fetch) : await resendRequest(config, fetch);
     return error ? { ok: false, error } : { ok: true };
   }
   try {
@@ -238,8 +327,12 @@ async function deliver(row: EmailDelivery) {
       text: [subject, subtitle, note, url].join("\n\n"),
       html: `<div style="max-width:540px;margin:auto;padding:28px;font:16px/1.6 Arial;color:#13342e;border-top:6px solid #118161"><strong>JengaPro</strong><h2>${row.subject}</h2><p>${subtitle}</p><p>${note}</p><a style="background:#10604c;color:white;padding:12px 20px;display:inline-block;border-radius:8px" href="${url}">Open JengaPro · Fungua</a><p style="color:#667;font-size:12px">Evodi Technologies</p></div>`,
     };
-    if (config.transport === "resend") {
-      const error = await resendRequest(config, fetch, { id: row.id, message });
+    if (config.transport !== "smtp") {
+      const delivery = { id: row.id, message };
+      const error =
+        config.transport === "gmail"
+          ? await gmailRequest(config, fetch, delivery)
+          : await resendRequest(config, fetch, delivery);
       if (error) return failure(error);
     } else {
       const result = await nodemailer
