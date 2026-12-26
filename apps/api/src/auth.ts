@@ -9,7 +9,7 @@ import { z } from "zod";
 import { audit, authenticated, cookieName, fail, mac, sha, type Tx } from "./core.ts";
 import { db } from "./db.ts";
 import { enqueue, linkToken, localLink, smtpConfig } from "./mail.ts";
-import { accessEmail, permitsAccount, platformAllowed } from "./previewAccess.ts";
+import { accessRateKey, permitsAccount, platformAllowed, previewUserFilter } from "./previewAccess.ts";
 import { testing, preview } from "./env.ts";
 import { currentSubscriptionExpired } from "./subscription.ts";
 import { enforceMemberLimit } from "./limits.ts";
@@ -19,7 +19,7 @@ const authLimit = rateLimit({
   windowMs: 15 * 60000,
   limit: testing ? 500 : 35,
   ...(preview
-    ? { keyGenerator: (req: import("express").Request) => sha(accessEmail(req) ?? "unverified") }
+    ? { keyGenerator: (req: import("express").Request) => sha(accessRateKey(req)) }
     : {}),
   standardHeaders: true,
   legacyHeaders: false,
@@ -157,8 +157,9 @@ auth.post("/login", authLimit, async (req, res) => {
   const input = z.strictObject({ email, password: z.string().min(1).max(120) }).parse(req.body);
   if (!permitsAccount(req, input.email)) fail(401, "INVALID_LOGIN");
   const user = await db.user.findUnique({ where: { email: input.email } });
-  const valid = await bcrypt.compare(input.password, user?.status === "ACTIVE" ? user.passwordHash : dummy);
-  if (!valid || !user || user.status !== "ACTIVE" || Buffer.byteLength(input.password) > 72)
+  const eligible = user?.status === "ACTIVE" && (!user.platform || platformAllowed(req));
+  const valid = await bcrypt.compare(input.password, eligible ? user.passwordHash : dummy);
+  if (!valid || !eligible || Buffer.byteLength(input.password) > 72)
     fail(401, "INVALID_LOGIN");
   const memberships = await db.membership.findMany({
     where: { userId: user.id, status: "ACTIVE", company: { status: "ACTIVE" } },
@@ -169,7 +170,6 @@ auth.post("/login", authLimit, async (req, res) => {
     memberships.find((m) => !currentSubscriptionExpired(m.company)) ??
     memberships.find((m) => m.role === "OWNER") ??
     memberships[0];
-  if (user.platform && !platformAllowed(req)) fail(403, "PLATFORM_RESTRICTED");
   signedIn(
     res,
     await db.$transaction(async (tx) => {
@@ -244,7 +244,7 @@ auth.post("/invites/accept", authLimit, async (req, res) => {
 auth.post("/reset/request", authLimit, async (req, res) => {
   const input = z.strictObject({ email }).parse(req.body);
   const user = await db.user.findUnique({ where: { email: input.email } });
-  if (user?.status === "ACTIVE" && permitsAccount(req, input.email)) {
+  if (user?.status === "ACTIVE" && permitsAccount(req, input.email) && (!user.platform || platformAllowed(req))) {
     await db.$transaction(async (tx) => issueReset(tx, user, null));
   }
   res.json({ data: { ok: true }, meta: {} });
@@ -257,7 +257,7 @@ auth.post("/reset/confirm", authLimit, async (req, res) => {
       tokenHash: sha(input.token),
       usedAt: null,
       expiresAt: { gt: new Date() },
-      ...(preview ? { user: { email: accessEmail(req) ?? "" } } : {}),
+      ...(preview ? { user: previewUserFilter(req) } : {}),
     };
     const link = await tx.reset.findFirst({ where });
     if (!link || !(await tx.reset.updateMany({ where, data: { usedAt: new Date() } })).count)

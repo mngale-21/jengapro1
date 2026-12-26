@@ -25,6 +25,7 @@ if (preview) {
   app.use(
     "/api/v1",
     accessGuard({
+      directCustomers: process.env.DIRECT_CUSTOMER_LOGIN === "true",
       issuer: process.env.CF_ACCESS_ISSUER ?? "",
       audience: process.env.CF_ACCESS_AUD ?? "",
       secret: process.env.ORIGIN_SECRET ?? "",

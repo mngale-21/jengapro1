@@ -1,5 +1,7 @@
-// This Worker is independent of the portfolio. The API validates the signed
-// Access assertion and shared origin secret before parsing the request body.
+// Render validates the Worker secret and independently verifies admin assertions.
+const adminCookie = "__Host-jp_access";
+const adminProof = (value, seconds) =>
+  `${adminCookie}=${value}; Max-Age=${seconds}; Path=/; Secure; HttpOnly; SameSite=Lax`;
 const noStore = { "Cache-Control": "private, no-store" };
 const problem = (status, code) =>
   Response.json(
@@ -12,7 +14,6 @@ const allowed = [
   "origin",
   "idempotency-key",
   "x-csrf-token",
-  "cf-access-jwt-assertion",
 ];
 function browserResponse(response, api) {
   const headers = new Headers(response.headers);
@@ -30,7 +31,15 @@ export async function handle(request, env, send = fetch) {
   if (url.protocol !== "https:" || !/^jengapro-preview\.[a-z0-9-]+\.workers\.dev$/.test(url.host))
     return problem(403, "HOST_REQUIRED");
   const assertion = request.headers.get("cf-access-jwt-assertion");
-  if (!assertion) return problem(403, "ACCESS_REQUIRED");
+  // Access protects only this entry point. Never put the proof in a URL or JS.
+  if (url.pathname === "/admin-login") {
+    if (request.method !== "GET" || !assertion || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(assertion))
+      return problem(403, "ACCESS_REQUIRED");
+    return new Response(null, {
+      status: 303,
+      headers: { ...noStore, Location: "/login", "Set-Cookie": adminProof(assertion, 3600) },
+    });
+  }
   if (url.pathname === "/healthz" || url.pathname.startsWith("/api/v1/")) {
     if (
       !/^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(env.API_ORIGIN ?? "") ||
@@ -43,11 +52,12 @@ export async function handle(request, env, send = fetch) {
       const value = request.headers.get(name);
       if (value) headers.set(name, value);
     }
-    const session = request.headers
-      .get("cookie")
-      ?.split(";")
-      .map((x) => x.trim())
-      .find((x) => /^jp_session=[a-f0-9]{64}$/.test(x));
+    const cookies = (request.headers.get("cookie") ?? "").split(";").map((x) => x.trim());
+    const proof = cookies.find((x) => x.startsWith(`${adminCookie}=`))?.slice(adminCookie.length + 1);
+    if (assertion || proof) headers.set("cf-access-jwt-assertion", assertion || proof);
+    const ip = request.headers.get("CF-Connecting-IP");
+    if (ip) headers.set("X-JengaPro-Client-IP", ip);
+    const session = cookies.find((x) => /^jp_session=[a-f0-9]{64}$/.test(x));
     if (session) headers.set("cookie", session);
     headers.set("X-JengaPro-Origin", env.ORIGIN_SECRET);
     const dest = new URL(env.API_ORIGIN);
@@ -62,7 +72,11 @@ export async function handle(request, env, send = fetch) {
         cache: "no-store",
       });
       if (response.status >= 300 && response.status < 400) return problem(502, "UNEXPECTED_REDIRECT");
-      return browserResponse(response, true);
+      const result = browserResponse(response, true);
+      if (proof && ((url.pathname === "/api/v1/auth/logout" && response.ok) ||
+          response.headers.get("X-JengaPro-Access-Expired") === "1"))
+        result.headers.append("Set-Cookie", adminProof("", 0));
+      return result;
     } catch {
       return problem(502, "API_UNAVAILABLE");
     }

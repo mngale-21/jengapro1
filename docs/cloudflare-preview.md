@@ -53,6 +53,28 @@ npm.cmd run preview:setup -- seed
 
 Never run the ordinary local demo seed against a hosted database.
 
+## Existing deployment with direct customer login
+
+For an existing private preview, the following steps replace the whole-host Access
+requirement and the recipient allowlist below. Keep the existing issuer, audience,
+Worker secret and application URLs. Never commit a local Wrangler config containing secrets.
+
+1. Deploy the updated API on Render with `DIRECT_CUSTOMER_LOGIN=true`. Without this
+   explicit setting the API continues to require Access for everybody.
+2. Deploy the matching Worker with the existing static export and Worker bindings.
+   From the project root run `npx.cmd --yes wrangler@4.176.0 deploy --config deploy/cloudflare/wrangler.jsonc`.
+3. In Cloudflare Zero Trust edit the existing Access application's public hostname.
+   Restrict its path to `admin-login` only, retain the admin allow policy and remove
+   any whole-host coverage for this hostname. Keep the same application AUD.
+4. Super Admin starts at `/admin-login` for Cloudflare verification, then signs in
+   with the matching account. Revisit this URL after logout or proof expiry (at
+   most one hour). For an admin reset open the link in that same browser.
+5. In a separate private window check that `/login`, `/invite` and `/reset` open
+   without Access. Verify a test customer can activate and sign in, while
+   `/admin-login` still prompts for Access and direct Render API calls return 403.
+
+To roll back, restore whole-host Access first, then disable direct login on Render.
+
 ## 3. Publish the new Worker and require Access
 
 After authorizing publication and completing the local dry run, run the command below. It creates or updates the named Worker in the currently selected Cloudflare account. A missing Cloudflare Access assertion blocks navigation and missing backend secrets block API forwarding. A first visit can show `ACCESS_REQUIRED` until you configure Access.

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { db } from "./db.ts";
 import { currentSubscriptionExpired } from "./subscription.ts";
 import { publish } from "./events.ts";
-import { accessEmail } from "./previewAccess.ts";
+import { previewUserFilter } from "./previewAccess.ts";
 import { origin, preview } from "./env.ts";
 
 export type Tx = Prisma.TransactionClient;
@@ -53,10 +53,11 @@ export const guardOrigin: RequestHandler = (req, res, next) => {
 export async function session(tx: Tx, req: Request) {
   const token = req.cookies?.[cookieName];
   if (!token) fail(401, "AUTH_REQUIRED");
-  const email = accessEmail(req);
-  if (preview && !email) fail(403, "ACCESS_REQUIRED");
   const row = await tx.session.findUnique({
-    where: { tokenHash: sha(token), user: { status: "ACTIVE", ...(preview ? { email } : {}) } },
+    where: {
+      tokenHash: sha(token),
+      user: { status: "ACTIVE", ...(preview ? previewUserFilter(req) : {}) },
+    },
   });
   const now = Date.now();
   if (!row || row.expiresAt.getTime() <= now || row.lastSeen.getTime() < now - 30 * 60_000)

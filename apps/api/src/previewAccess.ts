@@ -1,23 +1,31 @@
 import { timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
+import { ipKeyGenerator } from "express-rate-limit";
 import type { Request, RequestHandler } from "express";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
 import { preview } from "./env.ts";
 
-// The public Render URL is never a second login route. Only a request from
-// this Worker with an independently verified Cloudflare Access identity can pass.
+// Only the Worker can opt an unauthenticated visitor into the customer flow.
+const customers = new WeakMap<Request, string>();
 const identities = new WeakMap<Request, string>();
+export function previewUserFilter(req: Request) {
+  return customers.has(req) ? { platform: false } : { email: accessEmail(req) ?? "" };
+}
+export function accessRateKey(req: Request) {
+  return customers.get(req) ?? accessEmail(req) ?? "unverified";
+}
 export function accessEmail(req: Request) {
   return identities.get(req);
 }
 export function permitsAccount(req: Request, email: string) {
-  return !preview || accessEmail(req) === email.toLowerCase();
+  return !preview || customers.has(req) || accessEmail(req) === email.toLowerCase();
 }
 export function platformAllowed(req: Request) {
   return process.env.NODE_ENV !== "production" || (preview && !!accessEmail(req));
 }
 export function accessGuard(
-  config: { issuer: string; audience: string; secret: string },
+  config: { issuer: string; audience: string; secret: string; directCustomers?: boolean },
   key?: JWTVerifyGetKey,
 ): RequestHandler {
   const { issuer, audience, secret } = config;
@@ -44,22 +52,29 @@ export function accessGuard(
         });
     };
     res.set("Cache-Control", "private, no-store");
-    if (!assertion || header.length !== expected.length || !timingSafeEqual(header, expected))
+    if (header.length !== expected.length || !timingSafeEqual(header, expected))
       return reject();
-    try {
-      const { payload } = await jwtVerify(assertion, keys, {
-        issuer,
-        audience,
-        algorithms: ["RS256"],
-        requiredClaims: ["exp", "iat", "sub", "email"],
-      });
-      const email = z.email().parse(payload.email).toLowerCase();
-      identities.set(req, email);
-    } catch {
-      return reject();
+    if (!assertion) {
+      const ip = req.get("X-JengaPro-Client-IP") ?? "";
+      if (!config.directCustomers || !isIP(ip)) return reject();
+      customers.set(req, ipKeyGenerator(ip));
+    } else {
+      try {
+        const { payload } = await jwtVerify(assertion, keys, {
+          issuer,
+          audience,
+          algorithms: ["RS256"],
+          requiredClaims: ["exp", "iat", "sub", "email"],
+        });
+        identities.set(req, z.email().parse(payload.email).toLowerCase());
+      } catch {
+        res.set("X-JengaPro-Access-Expired", "1");
+        return reject();
+      }
     }
     // Never send proxy headers to controllers or trust the visitor's X-Forwarded-For.
     delete req.headers["x-jengapro-origin"];
+    delete req.headers["x-jengapro-client-ip"];
     delete req.headers["cf-access-jwt-assertion"];
     delete req.headers["x-forwarded-for"];
     next();
