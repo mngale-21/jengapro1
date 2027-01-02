@@ -5,6 +5,14 @@ import { dirname, resolve } from "node:path";
 const manifest = require.resolve("prisma/package.json");
 const cli = resolve(dirname(manifest), require(manifest).bin.prisma);
 const mode = process.argv[2];
+if (
+  mode !== "generate" &&
+  (process.env.RENDER ||
+    process.env.NODE_ENV === "production" ||
+    (process.env.JENGAPRO_TARGET && process.env.JENGAPRO_TARGET !== "local"))
+) {
+  throw Error("Local database commands are disabled outside development and tests.");
+}
 function run(args, test = false) {
   const p = spawnSync(process.execPath, args, {
     stdio: "inherit",

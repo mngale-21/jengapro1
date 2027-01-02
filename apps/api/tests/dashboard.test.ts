@@ -12,6 +12,26 @@ async function read(actor: Fixture["owner"], projectId: string) {
 }
 const kinds = (dashboard: { pending: { kind: string }[] }) => dashboard.pending.map((p) => p.kind).sort();
 
+test("QA-02 | a company admin loses portfolio finances immediately on revocation", async () => {
+  const { owner, admin, projectId, otherProjectId } = await fixture();
+  const member = `/members/${admin.membershipId}`;
+  const before = await read(admin, projectId);
+  assert.equal(before.portfolio.projects[0].budget, "1000000.00");
+
+  await owner.patch(member, { expectedVersion: 1, disabledActions: ["FINANCE"] }).expect(200);
+  const limited = await read(admin, projectId);
+  assert.equal(limited.projects[0].id, projectId);
+  assert.equal(limited.projects[0].budget, undefined);
+  assert.equal(limited.portfolio, undefined);
+  assert.deepEqual(limited.categories, []);
+  assert.deepEqual(limited.trend, []);
+  await admin.get(`/dashboard?projectId=${otherProjectId}`).expect(404);
+  assert.equal((await read(owner, projectId)).portfolio.budget, "1000000.00");
+
+  await owner.patch(member, { expectedVersion: 2, disabledActions: [] }).expect(200);
+  assert.equal((await read(admin, projectId)).portfolio.budget, before.portfolio.budget);
+});
+
 test("dashboards project role-specific data and only actionable budget decisions", async () => {
   const f = await fixture();
   const { projectId, companyId } = f;

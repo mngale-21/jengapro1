@@ -10,7 +10,7 @@ import { audit, authenticated, cookieName, fail, mac, sha, type Tx } from "./cor
 import { db } from "./db.ts";
 import { enqueue, linkToken, localLink, smtpConfig } from "./mail.ts";
 import { accessRateKey, permitsAccount, platformAllowed, previewUserFilter } from "./previewAccess.ts";
-import { testing, preview } from "./env.ts";
+import { testing, hosted } from "./env.ts";
 import { currentSubscriptionExpired } from "./subscription.ts";
 import { enforceMemberLimit } from "./limits.ts";
 
@@ -18,9 +18,7 @@ export const auth = Router();
 const authLimit = rateLimit({
   windowMs: 15 * 60000,
   limit: testing ? 500 : 35,
-  ...(preview
-    ? { keyGenerator: (req: import("express").Request) => sha(accessRateKey(req)) }
-    : {}),
+  ...(hosted ? { keyGenerator: (req: import("express").Request) => sha(accessRateKey(req)) } : {}),
   standardHeaders: true,
   legacyHeaders: false,
   handler: (_req, res) =>
@@ -131,7 +129,43 @@ export async function invite(
   });
   return { invitationId: id, deliveryStatus, ...(testing ? { inviteUrl: localLink("invite", raw) } : {}) };
 }
+
+// Lock the account before changing its reset links or replacing an existing session.
+// The lock lasts until this transaction commits or rolls back.
+async function lockAccount(tx: Tx, userId: string) {
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId}::uuid FOR NO KEY UPDATE`;
+}
+
+// Admin resets already lock Company before User. Take the session's company
+// foreign-key lock in that order too, so the two requests cannot deadlock.
+async function lockSessionCompany(tx: Tx, userId: string, companyId: string | null) {
+  if (!companyId) return;
+  const rows = await tx.$queryRaw<{ id: string }[]>`
+    SELECT c.id FROM "Company" c JOIN "Membership" m ON m."companyId" = c.id
+    WHERE c.id = ${companyId}::uuid AND m."userId" = ${userId}::uuid
+      AND c.status = 'ACTIVE' AND m.status = 'ACTIVE'
+    FOR KEY SHARE OF c`;
+  if (!rows.length) fail(403, "INACTIVE_MEMBERSHIP");
+}
+
+// bcrypt may finish after a reset. The conditional write checks the exact account
+// we authenticated and holds its row lock until the new session is committed.
+async function recordPasswordLogin(
+  tx: Tx,
+  user: { id: string; email: string; platform: boolean; passwordHash: string },
+) {
+  const { id, email, platform, passwordHash } = user;
+  const lastLoginAt = new Date();
+  const updated = await tx.user.updateMany({
+    where: { id, email, platform, status: "ACTIVE", passwordHash },
+    data: { lastLoginAt },
+  });
+  if (!updated.count) fail(401, "INVALID_LOGIN");
+  return lastLoginAt;
+}
+
 export async function issueReset(tx: Tx, user: { id: string; email: string }, companyId: string | null) {
+  await lockAccount(tx, user.id);
   const id = randomUUID();
   const raw = linkToken("reset", id);
   await tx.reset.updateMany({ where: { userId: user.id, usedAt: null }, data: { usedAt: new Date() } });
@@ -157,10 +191,10 @@ auth.post("/login", authLimit, async (req, res) => {
   const input = z.strictObject({ email, password: z.string().min(1).max(120) }).parse(req.body);
   if (!permitsAccount(req, input.email)) fail(401, "INVALID_LOGIN");
   const user = await db.user.findUnique({ where: { email: input.email } });
-  const eligible = user?.status === "ACTIVE" && (!user.platform || platformAllowed(req));
+  const eligible = user?.status === "ACTIVE" && permitsAccount(req, user.email, user.platform) &&
+    (!user.platform || platformAllowed(req));
   const valid = await bcrypt.compare(input.password, eligible ? user.passwordHash : dummy);
-  if (!valid || !eligible || Buffer.byteLength(input.password) > 72)
-    fail(401, "INVALID_LOGIN");
+  if (!valid || !eligible || Buffer.byteLength(input.password) > 72) fail(401, "INVALID_LOGIN");
   const memberships = await db.membership.findMany({
     where: { userId: user.id, status: "ACTIVE", company: { status: "ACTIVE" } },
     include: { company: { select: { subscriptionStatus: true, subscriptionExpiresAt: true } } },
@@ -170,14 +204,15 @@ auth.post("/login", authLimit, async (req, res) => {
     memberships.find((m) => !currentSubscriptionExpired(m.company)) ??
     memberships.find((m) => m.role === "OWNER") ??
     memberships[0];
+  const companyId = user.platform ? null : (membership?.companyId ?? null);
   signedIn(
     res,
     await db.$transaction(async (tx) => {
-      const lastLoginAt = new Date();
-      await tx.user.update({ where: { id: user.id }, data: { lastLoginAt } });
+      await lockSessionCompany(tx, user.id, companyId);
+      const lastLoginAt = await recordPasswordLogin(tx, user);
       if (membership && !user.platform)
         await tx.membership.update({ where: { id: membership.id }, data: { lastLoginAt } });
-      return openSession(tx, user.id, user.platform ? null : (membership?.companyId ?? null));
+      return openSession(tx, user.id, companyId);
     }),
   );
 });
@@ -194,7 +229,7 @@ auth.post("/invites/accept", authLimit, async (req, res) => {
       company: { status: "ACTIVE" },
     };
     const link = await tx.invite.findFirst({ where });
-    if (!link || !permitsAccount(req, link.email)) fail(409, "INVALID_INVITE");
+    if (!link || !permitsAccount(req, link.email, false)) fail(409, "INVALID_INVITE");
     await tx.$queryRaw`SELECT id FROM "Company" WHERE id = ${link.companyId}::uuid FOR UPDATE`;
     await enforceMemberLimit(tx, link.companyId);
     if (
@@ -220,6 +255,7 @@ auth.post("/invites/accept", authLimit, async (req, res) => {
         !(await bcrypt.compare(input.password, user.passwordHash))
       )
         fail(401, "INVALID_LOGIN");
+      await recordPasswordLogin(tx, user);
     } else user = await tx.user.create({ data: { name: input.name, email: link.email, passwordHash: hash } });
     // Possession of the single-use emailed link verifies the address in the activation transaction.
     await tx.user.updateMany({
@@ -244,7 +280,11 @@ auth.post("/invites/accept", authLimit, async (req, res) => {
 auth.post("/reset/request", authLimit, async (req, res) => {
   const input = z.strictObject({ email }).parse(req.body);
   const user = await db.user.findUnique({ where: { email: input.email } });
-  if (user?.status === "ACTIVE" && permitsAccount(req, input.email) && (!user.platform || platformAllowed(req))) {
+  if (
+    user?.status === "ACTIVE" &&
+    permitsAccount(req, input.email, user.platform) &&
+    (!user.platform || platformAllowed(req))
+  ) {
     await db.$transaction(async (tx) => issueReset(tx, user, null));
   }
   res.json({ data: { ok: true }, meta: {} });
@@ -256,14 +296,26 @@ auth.post("/reset/confirm", authLimit, async (req, res) => {
     const where = {
       tokenHash: sha(input.token),
       usedAt: null,
-      expiresAt: { gt: new Date() },
-      ...(preview ? { user: previewUserFilter(req) } : {}),
+      user: { status: "ACTIVE", ...previewUserFilter(req) },
     };
-    const link = await tx.reset.findFirst({ where });
-    if (!link || !(await tx.reset.updateMany({ where, data: { usedAt: new Date() } })).count)
-      fail(409, "INVALID_LINK");
-    await tx.user.update({ where: { id: link.userId }, data: { passwordHash, emailVerifiedAt: new Date() } });
-    await tx.session.deleteMany({ where: { userId: link.userId } });
+    const link = await tx.reset.findUnique({
+      where: { ...where, expiresAt: { gt: new Date() } },
+      select: { userId: true },
+    });
+    if (!link) fail(409, "INVALID_LINK");
+    const { userId } = link;
+    await lockAccount(tx, userId);
+    // Recheck expiry, single use and the Access identity after any wait for the lock.
+    const now = new Date();
+    const claimed = await tx.reset.updateMany({
+      where: { ...where, userId, expiresAt: { gt: now } },
+      data: { usedAt: now },
+    });
+    if (!claimed.count) fail(409, "INVALID_LINK");
+    // Invalidate any other outstanding links left by earlier concurrent requests.
+    await tx.reset.updateMany({ where: { userId, usedAt: null }, data: { usedAt: now } });
+    await tx.user.update({ where: { id: userId }, data: { passwordHash, emailVerifiedAt: now } });
+    await tx.session.deleteMany({ where: { userId } });
   });
   res.json({ data: { ok: true }, meta: {} });
 });
@@ -277,7 +329,10 @@ auth.post("/switch-company", authenticated, async (req, res) => {
   signedIn(
     res,
     await db.$transaction(async (tx) => {
-      await tx.session.delete({ where: { id } });
+      await lockSessionCompany(tx, userId, companyId);
+      await lockAccount(tx, userId);
+      const previous = await tx.session.deleteMany({ where: { id, userId } });
+      if (!previous.count) fail(401, "SESSION_EXPIRED");
       return openSession(tx, userId, companyId);
     }),
   );

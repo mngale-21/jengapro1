@@ -2,13 +2,14 @@ import bcrypt from "bcryptjs";
 import { email, newPassword } from "@jengapro/contracts";
 import { audit } from "../src/core.ts";
 import { db } from "../src/db.ts";
-import { databaseUrl, preview, testing } from "../src/env.ts";
+import { databaseUrl, hosted, publicLogin, preview, testing } from "../src/env.ts";
 
 async function seed() {
   const previewSeed = process.argv.includes("--preview");
-  if (testing || previewSeed !== preview || (!preview && process.env.NODE_ENV === "production"))
+  if (testing || previewSeed !== preview || process.argv.includes("--public") !== publicLogin ||
+      (!hosted && process.env.NODE_ENV === "production"))
     return "local-only";
-  if (preview && (process.env.RENDER === "true" || process.env.NODE_ENV !== "production"))
+  if (hosted && (process.env.RENDER === "true" || process.env.NODE_ENV !== "production"))
     return "local-only";
   const address = email.safeParse(process.env.SUPER_ADMIN_EMAIL);
   const secret = newPassword.safeParse(process.env.SUPER_ADMIN_PASSWORD);
@@ -44,7 +45,7 @@ async function seed() {
 try {
   const status = await seed();
   if (status === "created" || status === "unchanged") {
-    console.log((preview ? "Preview" : "Local") + " Super Admin " + status + ".");
+    console.log((publicLogin ? "Public" : preview ? "Preview" : "Local") + " Super Admin " + status + ".");
   } else {
     const errors = {
       "local-only": "Incorrect admin setup target.",

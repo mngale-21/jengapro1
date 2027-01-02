@@ -1,6 +1,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID, randomBytes } from "node:crypto";
+import ExcelJS from "exceljs";
 import request from "supertest";
 import { app } from "../src/app.ts";
 import { origin } from "../src/env.ts";
@@ -27,6 +28,112 @@ async function accept(link: string, name: string, role: string) {
     data.csrfToken,
   );
 }
+
+test("QA-02 FIN-02 | disabling finance blocks procurement decisions, amounts and payment details", async () => {
+  const f = await fixture();
+  const { companyId, projectId, siteId, admin, accountant, owner } = f;
+  const query = `?projectId=${projectId}`;
+  const material = { name: "Cement", sku: "C1", category: "Masonry", unit: "bag" };
+  const materialId = (await f.store.post("/materials", material).expect(200)).body.data.id;
+  const supplier = { name: "Supplier", contact: "vendor@example.test" };
+  const supplierId = (await f.procurement.post("/suppliers", supplier).expect(200)).body.data.id;
+  const demand = {
+    projectId,
+    siteId,
+    materialId,
+    workPackageId: f.packageId,
+    quantity: "10",
+    reason: "Masonry",
+  };
+  const materialRequestId = (await f.engineer.post("/material-requests", demand).expect(200)).body.data.id;
+  await f.manager.post(`/material-requests/${materialRequestId}/approve`, review(1)).expect(200);
+  const start = { expectedVersion: 2, materialRequestId };
+  const id = (await f.store.post("/procurement", start).expect(200)).body.data.id;
+  const path = `/procurement/${id}`;
+  const evidence = await f.procurement
+    .upload("/attachments", { projectId, siteId, kind: "QUOTE" }, Buffer.from("%PDF-1.4\n%%EOF\n"), "bid.pdf")
+    .expect(200);
+  const bid = {
+    ...one,
+    supplierId,
+    quantity: "10",
+    unitCost: "2500",
+    reference: "Q1",
+    evidenceId: evidence.body.data.id,
+  };
+  const quoteId = (await f.procurement.post(`${path}/quotes`, bid).expect(200)).body.data.id;
+  const verify = { ...review(2), quoteId, budgetLineId: f.lineId };
+  const setFinance = (actor: Person, expectedVersion: number, enabled: boolean) =>
+    owner
+      .patch(`/members/${actor.membershipId}`, {
+        expectedVersion,
+        disabledActions: enabled ? [] : ["FINANCE"],
+      })
+      .expect(200);
+  const board = async (actor: Person) => (await actor.get(`/procurement${query}`).expect(200)).body.data;
+  const state = () =>
+    db.procurementRequest.findFirstOrThrow({
+      where: { companyId, projectId, id },
+      select: { status: true, version: true, expenseId: true },
+    });
+
+  await setFinance(accountant, 1, false);
+  const denied = await accountant.post(`${path}/verify`, verify).expect(403);
+  assert.equal(denied.body.error.code, "PERMISSION_DISABLED");
+  assert.deepEqual(await state(), { status: "QUOTED", version: 2, expenseId: null });
+  await setFinance(accountant, 2, true);
+  await accountant.post(`${path}/verify`, verify).expect(200);
+  await setFinance(admin, 1, false);
+  for (const action of ["approve", "return"]) {
+    const result = await admin.post(`${path}/${action}`, review(3)).expect(403);
+    assert.equal(result.body.error.code, "PERMISSION_DISABLED");
+  }
+  assert.deepEqual(await state(), { status: "VERIFIED", version: 3, expenseId: null });
+  assert.equal(await db.expense.count({ where: { companyId, projectId, materialRequestId } }), 0);
+  assert.equal(await db.expenseApproval.count({ where: { companyId, projectId } }), 0);
+  assert.equal(await db.auditLog.count({ where: { companyId, targetId: id, actorId: admin.userId } }), 0);
+
+  await owner.post(`${path}/approve`, review(3)).expect(200);
+  assert.equal((await board(accountant)).requests[0].payment, "APPROVED");
+  const officer = await board(f.procurement);
+  assert.equal(officer.requests[0].quotes[0].id, quoteId);
+  assert.deepEqual(officer.lines, []);
+  assert.equal(officer.requests[0].payment, undefined);
+  await setFinance(accountant, 3, false);
+  for (const actor of [admin, accountant, f.store]) {
+    const limited = await board(actor);
+    assert.deepEqual(limited.lines, []);
+    const row = limited.requests[0];
+    assert.equal(row.material.name, "Cement");
+    assert.equal(row.status, "APPROVED");
+    assert.deepEqual(row.quotes, []);
+    for (const key of ["payment", "budgetLineId", "selectedQuoteId", "checkNote", "decisionNote"])
+      assert.ok(!(key in row));
+    const report = (await actor.get(`/reports/procurement${query}`).expect(200)).body.data;
+    assert.equal(report.columns.length, 7);
+    assert.equal(report.rows[0].length, 7);
+    assert.deepEqual(report.totals, []);
+  }
+  const file = await admin
+    .post(`/reports/procurement/export${query}&format=xlsx&lang=sw`)
+    .buffer(true)
+    .parse((stream, done) => {
+      const chunks: Buffer[] = [];
+      stream.on("data", (chunk) => chunks.push(chunk));
+      stream.on("end", () => done(null, Buffer.concat(chunks)));
+    })
+    .expect(200);
+  const book = new ExcelJS.Workbook();
+  await book.xlsx.load(file.body);
+  assert.equal(book.worksheets[0].columnCount, 7);
+  assert.equal(book.worksheets[0].lastRow?.getCell(7).value, "APPROVED");
+  await setFinance(admin, 2, true);
+  assert.equal((await board(admin)).requests[0].budgetLineId, f.lineId);
+  assert.equal(await db.expense.count({ where: { companyId, projectId, materialRequestId } }), 1);
+  const restored = (await admin.get(`/reports/procurement${query}`).expect(200)).body.data;
+  assert.equal(restored.totals[7], "25000.00");
+  await f.other.post(`/reports/procurement/export${query}&format=pdf`).expect(404);
+});
 
 test("Connected pilot | registration, DRAFT planning, authorized cash and material posting, approved progress and reports", async () => {
   const { platform, other } = await fixture();

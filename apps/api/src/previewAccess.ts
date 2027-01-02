@@ -4,13 +4,16 @@ import { ipKeyGenerator } from "express-rate-limit";
 import type { Request, RequestHandler } from "express";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
-import { preview } from "./env.ts";
+import { hosted } from "./env.ts";
 
 // Only the Worker can opt an unauthenticated visitor into the customer flow.
 const customers = new WeakMap<Request, string>();
 const identities = new WeakMap<Request, string>();
-export function previewUserFilter(req: Request) {
-  return customers.has(req) ? { platform: false } : { email: accessEmail(req) ?? "" };
+const administrators = new WeakSet<Request>();
+export function previewUserFilter(req: Request): { email?: string; platform?: boolean } {
+  if (customers.has(req)) return { platform: false };
+  if (!hosted && !identities.has(req)) return {};
+  return { email: accessEmail(req) ?? "", ...(administrators.has(req) ? { platform: true } : {}) };
 }
 export function accessRateKey(req: Request) {
   return customers.get(req) ?? accessEmail(req) ?? "unverified";
@@ -18,11 +21,14 @@ export function accessRateKey(req: Request) {
 export function accessEmail(req: Request) {
   return identities.get(req);
 }
-export function permitsAccount(req: Request, email: string) {
-  return !preview || customers.has(req) || accessEmail(req) === email.toLowerCase();
+export function permitsAccount(req: Request, email: string, platform?: boolean) {
+  const filter = previewUserFilter(req);
+  return (filter.email === undefined || filter.email === email.toLowerCase()) &&
+    (platform === undefined || filter.platform === undefined || filter.platform === platform);
 }
 export function platformAllowed(req: Request) {
-  return process.env.NODE_ENV !== "production" || (preview && !!accessEmail(req));
+  if (customers.has(req)) return false;
+  return process.env.NODE_ENV !== "production" || (hosted && !!accessEmail(req));
 }
 export function accessGuard(
   config: { issuer: string; audience: string; secret: string; directCustomers?: boolean },
@@ -59,6 +65,7 @@ export function accessGuard(
       if (!config.directCustomers || !isIP(ip)) return reject();
       customers.set(req, ipKeyGenerator(ip));
     } else {
+      if (config.directCustomers && req.get("X-JengaPro-Client-IP") !== undefined) return reject();
       try {
         const { payload } = await jwtVerify(assertion, keys, {
           issuer,
@@ -67,6 +74,7 @@ export function accessGuard(
           requiredClaims: ["exp", "iat", "sub", "email"],
         });
         identities.set(req, z.email().parse(payload.email).toLowerCase());
+        if (config.directCustomers) administrators.add(req);
       } catch {
         res.set("X-JengaPro-Access-Expired", "1");
         return reject();

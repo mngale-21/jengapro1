@@ -11,7 +11,7 @@ import { reports } from "./reports.ts";
 
 import { tasksRouter } from "./tasks.ts";
 import { procurement } from "./procurement.ts";
-import { preview } from "./env.ts";
+import { hosted, publicLogin } from "./env.ts";
 import { accessGuard } from "./previewAccess.ts";
 import { messages } from "./messages.ts";
 
@@ -21,11 +21,11 @@ app.use(helmet({ strictTransportSecurity: process.env.NODE_ENV === "production" 
 app.get("/healthz", (_req, res) => {
   res.set("Cache-Control", "no-store").json({ data: { status: "ok" }, meta: {} });
 });
-if (preview) {
+if (hosted) {
   app.use(
     "/api/v1",
     accessGuard({
-      directCustomers: process.env.DIRECT_CUSTOMER_LOGIN === "true",
+      directCustomers: publicLogin,
       issuer: process.env.CF_ACCESS_ISSUER ?? "",
       audience: process.env.CF_ACCESS_AUD ?? "",
       secret: process.env.ORIGIN_SECRET ?? "",

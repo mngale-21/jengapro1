@@ -5,7 +5,7 @@ import { Router, type RequestHandler } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { audit, checkProject, checkSite, fail, requireRole, route, type Context, type Tx } from "./core.ts";
-import { testing } from "./env.ts";
+import { testing, training } from "./env.ts";
 import { full, id } from "./operationRules.ts";
 
 export const attachments = Router();
@@ -91,11 +91,11 @@ function authorizeKind(c: Context, projectId: string, kind: Kind) {
   }
 }
 
-const localRoot = resolve("uploads", testing ? "test" : "development");
+const localRoot = resolve("uploads", training ? "training" : testing ? "test" : "development");
 function objectKey(companyId: string, projectId: string, fileId: string) {
   return [companyId, projectId, fileId].join("/");
 }
-const r2 = !testing && process.env.STORAGE_DRIVER === "r2";
+const r2 = !testing && !training && process.env.STORAGE_DRIVER === "r2";
 
 attachments.post(
   "/attachments",

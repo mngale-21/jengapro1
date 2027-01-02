@@ -19,6 +19,43 @@ const project = {
 const version = { expectedVersion: 1 };
 const review = { ...version, reason: "Checked the approved scope" };
 
+test("QA-02 PLANNING blocks project edits without blocking reads or admin status changes", async () => {
+  const f = await fixture();
+  const url = "/projects/" + f.projectId;
+  const members = [f.manager, f.admin];
+  for (const member of members) {
+    await f.owner
+      .patch("/members/" + member.membershipId, { ...version, disabledActions: ["PLANNING"] })
+      .expect(200);
+  }
+  const before = (await f.owner.get(url).expect(200)).body.data;
+  const hold = { expectedVersion: before.version, status: "ON_HOLD" };
+  for (const member of members) {
+    await member.get(url).expect(200);
+    const denied = await member.patch(url, { expectedVersion: before.version, notes: "Change" }).expect(403);
+    assert.equal(denied.body.error.code, "PERMISSION_DISABLED");
+  }
+  await f.manager.patch(url, hold).expect(403);
+  const mixed = await f.admin.patch(url, { ...hold, blockers: "Delay" }).expect(403);
+  assert.equal(mixed.body.error.code, "PERMISSION_DISABLED");
+  assert.deepEqual((await f.owner.get(url).expect(200)).body.data, before);
+  assert.equal(
+    await db.auditLog.count({
+      where: { companyId: f.companyId, targetId: f.projectId, action: "project.update" },
+    }),
+    0,
+  );
+  await f.admin.patch(url, hold).expect(200);
+  await f.owner
+    .patch("/members/" + f.manager.membershipId, { expectedVersion: 2, disabledActions: [] })
+    .expect(200);
+  const updated = await f.manager
+    .patch(url, { expectedVersion: before.version + 1, notes: "Reviewed" })
+    .expect(200);
+  assert.equal(updated.body.data.notes, "Reviewed");
+  assert.equal(updated.body.data.status, "ON_HOLD");
+});
+
 test("PRJ-01–06: require scoped sites, staff, dates, version and 100% baseline before activation", async () => {
   const f = await fixture();
   await f.store.post("/projects", project).expect(403);

@@ -38,6 +38,7 @@ export async function tasks(tx: Tx, c: Context) {
   const pending: Task[] = [];
   const basic = { id: true, projectId: true, createdAt: true } as const;
   const manager = c.all || role === "PROJECT_MANAGER";
+  const finance = !c.disabledActions.includes("FINANCE");
   if (role === "OWNER") {
     for (const p of projects)
       if (p.completionStatus === "SUBMITTED")
@@ -52,7 +53,7 @@ export async function tasks(tx: Tx, c: Context) {
       if (p.status === "DRAFT" && p.baselineStatus === "SUBMITTED" && p.baselineSubmittedBy !== userId)
         pending.push({ id: p.id, projectId: p.id, title: p.name, kind: "baseline", createdAt: p.updatedAt });
   }
-  if (c.all || role === "ACCOUNTANT" || role === "PROJECT_MANAGER") {
+  if (finance && (manager || role === "ACCOUNTANT")) {
     const revisions = await tx.budgetRevision.findMany({
       where: {
         ...planningScope,
@@ -145,7 +146,7 @@ export async function tasks(tx: Tx, c: Context) {
     for (const { workDone, ...r } of drafts)
       pending.push({ ...r, title: workDone, kind: manager ? "report" : "submitReport" });
   }
-  if (role === "SITE_ENGINEER") {
+  if (finance && role === "SITE_ENGINEER") {
     const drafts = await tx.expense.findMany({
       where: { ...siteScope, status: "DRAFT", createdBy: userId },
       select: { ...basic, description: true },
@@ -153,7 +154,7 @@ export async function tasks(tx: Tx, c: Context) {
     for (const { description, ...e } of drafts)
       pending.push({ ...e, title: description, kind: "submitExpense" });
   }
-  if (role === "ACCOUNTANT") {
+  if (finance && role === "ACCOUNTANT") {
     const funds = await tx.funding.findMany({
       where: { ...projectScope, status: "DRAFT" },
       select: { ...basic, source: true },
@@ -189,7 +190,6 @@ export async function tasks(tx: Tx, c: Context) {
       });
   }
   const rules: Record<string, string[]> = {
-    FINANCE: ["expense", "submitExpense", "budget", "checkBudget", "pay", "funding", "submitBudget"],
     INVENTORY: ["material", "issue", "count", "postCount", "receive"],
     PROGRESS: ["report", "submitReport"],
     PLANNING: ["baseline", "completion", "proposal"],
@@ -201,9 +201,9 @@ export async function tasks(tx: Tx, c: Context) {
 }
 
 // Portfolio totals include the entire company and use signed, posted ledger
-// events. Only owners and company administrators can request this projection.
+// events. Company-wide project scope alone does not grant finance access.
 export async function portfolio(tx: Tx, c: Context, day: Date) {
-  if (!c.all) return;
+  if (!c.all || c.disabledActions.includes("FINANCE")) return;
   const companyId = c.companyId;
   const current = await tx.project.findMany({
     where: { companyId },

@@ -6,7 +6,7 @@ import { db } from "./db.ts";
 import { currentSubscriptionExpired } from "./subscription.ts";
 import { publish } from "./events.ts";
 import { previewUserFilter } from "./previewAccess.ts";
-import { origin, preview } from "./env.ts";
+import { origin } from "./env.ts";
 
 export type Tx = Prisma.TransactionClient;
 export type Context = {
@@ -56,7 +56,7 @@ export async function session(tx: Tx, req: Request) {
   const row = await tx.session.findUnique({
     where: {
       tokenHash: sha(token),
-      user: { status: "ACTIVE", ...(preview ? previewUserFilter(req) : {}) },
+      user: { status: "ACTIVE", ...previewUserFilter(req) },
     },
   });
   const now = Date.now();

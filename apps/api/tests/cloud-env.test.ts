@@ -32,6 +32,21 @@ function probe(overrides: Record<string, string | undefined>, migrating = false)
   return run.status;
 }
 
+test("public release requires the single Worker and its own verified Neon database", () => {
+  const env = {
+    JENGAPRO_TARGET: "public",
+    DATABASE_URL: pooled.replace("jengapro_preview", "jengapro_production"),
+    MIGRATION_URL: direct.replace("jengapro_preview", "jengapro_production"),
+  };
+  assert.equal(probe(env, true), 0);
+  assert.equal(probe({ ...env, RENDER: "true", MIGRATION_URL: undefined }), 0);
+  assert.equal(probe({ ...env, DATABASE_URL: pooled }), 1);
+  assert.equal(probe({ ...env, MIGRATION_URL: direct }, true), 1);
+  assert.equal(probe({ ...env, JENGAPRO_TARGET: "preview" }), 1);
+  const other = origin.replace("evodi", "other");
+  assert.equal(probe({ ...env, APP_ORIGIN: other, APP_URL: other }), 1);
+});
+
 test("preview permits verified Neon connections and requires a matching direct migration endpoint", () => {
   assert.equal(probe({ RENDER: "true" }), 0);
   assert.equal(probe({ DATABASE_URL: direct, MIGRATION_URL: undefined }), 0);

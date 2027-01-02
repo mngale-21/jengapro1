@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import request from "supertest";
 import { app } from "../src/app.ts";
 import { origin } from "../src/env.ts";
+import { linkToken } from "../src/mail.ts";
 import { db, fixture } from "./helpers.ts";
 
 after(async () => {
@@ -83,6 +84,96 @@ test("employee suspension terminates access, password reset is private and admin
     .expect(200);
   const row = (await f.owner.get("/members?role=PROJECT_MANAGER").expect(200)).body.data[0];
   assert.ok(row.lastLoginAt);
+});
+
+test("QA-01 owner revokes only the employee's sessions in this company, with safe retries", async () => {
+  const f = await fixture();
+  const { userId, email, membershipId } = f.engineer;
+  const url = `/members/${membershipId}/revoke-sessions`;
+  const credentials = { email, password: f.password };
+  const secondDevice = request.agent(app);
+  await secondDevice.post("/api/v1/auth/login").set("Origin", origin).send(credentials).expect(200);
+  const invitation = await f.other.post("/invites", { email, role: "SITE_ENGINEER" }).expect(200);
+  const otherDevice = request.agent(app);
+  await otherDevice
+    .post("/api/v1/auth/invites/accept")
+    .set("Origin", origin)
+    .send({
+      name: "Test Engineer",
+      password: f.password,
+      token: linkToken("invite", invitation.body.data.invitationId),
+    })
+    .expect(200);
+  const memberships = () =>
+    db.membership.findMany({
+      where: { userId },
+      orderBy: { id: "asc" },
+      include: { assignments: { orderBy: { id: "asc" } } },
+    });
+  const before = await memberships();
+  assert.equal(before.length, 2);
+  assert.ok(before.every((member) => member.status === "ACTIVE"));
+  const key = randomUUID();
+  const body = { expectedVersion: 1 };
+  const revoke = () => f.owner.post(url, body, key).expect(200);
+  const [result, retry] = await Promise.all([revoke(), revoke()]);
+  assert.deepEqual(result.body.data, { revokedCount: 2 });
+  assert.deepEqual(retry.body, result.body);
+  await f.engineer.get("/auth/me").expect(401);
+  await f.engineer.post("/auth/switch-company", { companyId: f.otherCompanyId }).expect(401);
+  await secondDevice.get("/api/v1/auth/me").expect(401);
+  const otherProfile = await otherDevice.get("/api/v1/auth/me").expect(200);
+  assert.equal(otherProfile.body.data.companyId, f.otherCompanyId);
+  await f.accountant.get("/auth/me").expect(200);
+  assert.deepEqual(await memberships(), before);
+
+  // An old retry must never log out a device that signed in after revocation.
+  await secondDevice.post("/api/v1/auth/login").set("Origin", origin).send(credentials).expect(200);
+  await revoke();
+  await f.owner.post(url, { expectedVersion: 2 }, key).expect(409);
+  const fresh = await secondDevice.get("/api/v1/auth/me").expect(200);
+  assert.equal(fresh.body.data.companyId, f.companyId);
+  const events = await db.auditLog.findMany({
+    where: { action: "member.sessions_revoked", targetId: membershipId },
+    select: { companyId: true, actorId: true, targetType: true, details: true },
+  });
+  assert.deepEqual(events, [
+    {
+      companyId: f.companyId,
+      actorId: f.owner.userId,
+      targetType: "Membership",
+      details: { revokedCount: 2 },
+    },
+  ]);
+  const activity = await f.owner.get(`/members/${membershipId}/activity`).expect(200);
+  assert.equal(activity.body.data.rows[0].action, "member.sessions_revoked");
+});
+
+test("QA-03 owner revocation rejects invalid targets, unauthorized callers and stale requests", async () => {
+  const f = await fixture();
+  const url = `/members/${f.manager.membershipId}/revoke-sessions`;
+  const body = { expectedVersion: 1 };
+  await f.admin.post(url, body).expect(403);
+  await f.engineer.post(url, body).expect(403);
+  await f.platform.post(url, body).expect(403);
+  await f.other.post(url, body).expect(404);
+  await f.owner.post(`/members/${f.owner.membershipId}/revoke-sessions`, body).expect(403);
+  await f.owner.post(url, body).set("X-CSRF-Token", "invalid").expect(403);
+  await f.owner.post(url, body).unset("Idempotency-Key").expect(400);
+  await f.owner.post(url).expect(400);
+  await f.owner.post(url, { ...body, companyId: f.otherCompanyId }).expect(400);
+  await f.owner.post(url, { ...body, userId: f.accountant.userId }).expect(400);
+  await f.owner.post(url, { expectedVersion: 2 }).expect(409);
+  await f.manager.get("/auth/me").expect(200);
+  await f.owner.patch(`/members/${f.manager.membershipId}`, { ...body, status: "SUSPENDED" }).expect(200);
+  const inactive = await f.owner.post(url, { expectedVersion: 2 }).expect(409);
+  assert.equal(inactive.body.error.code, "INACTIVE_MEMBERSHIP");
+  assert.equal(
+    await db.auditLog.count({
+      where: { targetId: f.manager.membershipId, action: "member.sessions_revoked" },
+    }),
+    0,
+  );
 });
 
 test("role changes narrow grants, assignment changes are deduplicated, validated and audited", async () => {

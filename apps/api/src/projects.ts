@@ -157,15 +157,18 @@ projects.patch(
       .partial()
       .extend({ expectedVersion, status: projectStatus.optional(), reason: reason.optional() })
       .parse(req.body);
+    // Detail edits and status transitions share this route but have separate permissions.
+    const detailKeys = Object.keys(fields);
+    if (detailKeys.length && c.disabledActions.includes("PLANNING")) fail(403, "PERMISSION_DISABLED");
     version(p, v);
-    if (!status && !Object.keys(fields).length) fail(400, "EMPTY_PATCH");
+    if (!status && !detailKeys.length) fail(400, "EMPTY_PATCH");
     if (status && !transitions[p.status]?.includes(status)) fail(409, "INVALID_TRANSITION");
     if (status) requireRole(c);
-    if (Object.keys(fields).length) {
+    if (detailKeys.length) {
       mutable(p);
       if (
         (p.status !== "DRAFT" || !editablePlan(p)) &&
-        Object.keys(fields).some((k) => !["notes", "blockers"].includes(k))
+        detailKeys.some((k) => !["notes", "blockers"].includes(k))
       )
         fail(409, "BASELINE_FROZEN");
       if ((fields.plannedEnd ?? p.plannedEnd) < (fields.plannedStart ?? p.plannedStart))

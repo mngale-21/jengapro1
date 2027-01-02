@@ -429,6 +429,25 @@ async function managedMember(tx: Tx, c: Context, id: string) {
   return member;
 }
 
+function revokeMemberSessions(tx: Tx, c: Context, member: { userId: string }) {
+  return tx.session.deleteMany({ where: { companyId: c.companyId, userId: member.userId } });
+}
+
+admin.post(
+  "/members/:id/revoke-sessions",
+  route(async (tx, c, req) => {
+    if (c.role !== "OWNER") fail(403, "OWNER_REQUIRED");
+    const member = await managedMember(tx, c, z.uuid().parse(req.params.id));
+    const { expectedVersion } = z.strictObject({ expectedVersion: z.int().positive() }).parse(req.body);
+    if (member.version !== expectedVersion) fail(409, "STALE_VERSION");
+    if (member.status !== "ACTIVE") fail(409, "INACTIVE_MEMBERSHIP");
+
+    const { count: revokedCount } = await revokeMemberSessions(tx, c, member);
+    await audit(tx, c, "member.sessions_revoked", "Membership", member.id, { revokedCount });
+    return { revokedCount };
+  }),
+);
+
 admin.post(
   "/members/:id/reset",
   route(async (tx, c, req) => {
@@ -528,8 +547,7 @@ admin.patch(
         version: { increment: 1 },
       },
     });
-    if (statusChanged)
-      await tx.session.deleteMany({ where: { companyId: c.companyId, userId: member.userId } });
+    if (statusChanged) await revokeMemberSessions(tx, c, member);
     await audit(tx, c, "member.updated", "Membership", id, {
       role: row.role,
       status: row.status,

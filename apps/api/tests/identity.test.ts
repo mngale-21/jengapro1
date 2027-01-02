@@ -1,12 +1,14 @@
 import { test, after } from "node:test";
 import { strict as assert } from "node:assert";
 import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import request from "supertest";
 import ExcelJS from "exceljs";
 import { app } from "../src/app.ts";
 import { db, fixture } from "./helpers.ts";
 import { sha } from "../src/core.ts";
 import { origin } from "../src/env.ts";
+import { linkToken } from "../src/mail.ts";
 
 after(async () => {
   await db.$disconnect();
@@ -16,6 +18,128 @@ const publicPost = (path: string, body: object) =>
     .post("/api/v1/auth/" + path)
     .set("Origin", origin)
     .send(body);
+
+// Hold only this fixture's account. Release it once both real HTTP requests are
+// queued in order, including a second waiter blocked behind the first.
+async function raceOnAccount(userId: string, ...requests: ReturnType<typeof publicPost>[]) {
+  const pending: Promise<number>[] = [];
+  await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId}::uuid FOR UPDATE`;
+    for (const req of requests) {
+      pending.push(req.then((response) => response.status));
+      const deadline = Date.now() + 6000;
+      while (true) {
+        const [row] = await tx.$queryRaw<{ waiting: number }[]>`
+          WITH RECURSIVE queue(pid) AS (
+            SELECT pg_backend_pid()
+            UNION
+            SELECT l.pid FROM pg_locks l JOIN queue q ON q.pid = ANY(pg_blocking_pids(l.pid))
+            WHERE NOT l.granted
+          )
+          SELECT (count(*) - 1)::int AS waiting FROM queue`;
+        if (row.waiting === pending.length) break;
+        assert.ok(Date.now() < deadline, "Timed out waiting for the account lock");
+        await delay(20);
+      }
+    }
+  });
+  return Promise.all(pending);
+}
+
+test("QA-03 recovery | concurrent self-service and administrator requests leave one usable link", async () => {
+  const { owner, engineer } = await fixture();
+  const { userId, email, membershipId } = engineer;
+  const statuses = await raceOnAccount(
+    userId,
+    publicPost("reset/request", { email }),
+    owner.post(`/members/${membershipId}/reset`),
+  );
+  assert.deepEqual(statuses, [200, 200]);
+  const links = await db.reset.findMany({ where: { userId }, select: { id: true, usedAt: true } });
+  assert.equal(links.length, 2);
+  const current = links.filter((link) => !link.usedAt);
+  assert.equal(current.length, 1);
+  const old = links.find((link) => link.usedAt);
+  assert.ok(old);
+  const password = randomBytes(20).toString("hex");
+  await publicPost("reset/confirm", { token: linkToken("reset", old.id), password }).expect(409);
+  await engineer.get("/auth/me").expect(200);
+  const form = { token: linkToken("reset", current[0].id), password };
+  const results = await Promise.all([publicPost("reset/confirm", form), publicPost("reset/confirm", form)]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+  await engineer.get("/auth/me").expect(401);
+  await owner.get("/auth/me").expect(200);
+});
+
+test("QA-03 recovery | a login that checked the old password cannot outlive a reset", async () => {
+  const f = await fixture();
+  const { userId, email } = f.owner;
+  const login = { email, password: f.password };
+  await publicPost("login", login).expect(200);
+  assert.equal(await db.session.count({ where: { userId } }), 2);
+  const response = await publicPost("reset/request", { email }).expect(200);
+  const unknown = await publicPost("reset/request", { email: randomUUID() + "@jenga.test" }).expect(200);
+  assert.deepEqual(response.body, { data: { ok: true }, meta: {} });
+  assert.deepEqual(unknown.body, response.body);
+  const link = await db.reset.findFirstOrThrow({ where: { userId, usedAt: null } });
+  const password = randomBytes(20).toString("hex");
+  const statuses = await raceOnAccount(
+    userId,
+    publicPost("reset/confirm", { token: linkToken("reset", link.id), password }),
+    publicPost("login", login),
+  );
+  assert.deepEqual(statuses, [200, 401]);
+  assert.equal(await db.session.count({ where: { userId } }), 0);
+  await f.owner.get("/auth/me").expect(401);
+  await publicPost("login", login).expect(401);
+  await publicPost("login", { email, password }).expect(200);
+});
+
+test("QA-03 recovery | two previously outstanding reset links cannot both change the password", async () => {
+  const { owner } = await fixture();
+  const tokens = [randomBytes(32).toString("hex"), randomBytes(32).toString("hex")];
+  await db.reset.createMany({
+    data: tokens.map((token) => ({
+      userId: owner.userId,
+      tokenHash: sha(token),
+      expiresAt: new Date(Date.now() + 60000),
+    })),
+  });
+  const replies = await Promise.all(
+    tokens.map((token) => publicPost("reset/confirm", { token, password: randomBytes(20).toString("hex") })),
+  );
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(await db.reset.count({ where: { userId: owner.userId, usedAt: null } }), 0);
+});
+
+test("QA-03 recovery | invitation acceptance and company switching cannot revive a revoked session", async () => {
+  const f = await fixture();
+  const { email, userId } = f.owner;
+  const invite = await f.other.post("/invites", { email, role: "SITE_ENGINEER" }).expect(200);
+  const token = linkToken("invite", invite.body.data.invitationId);
+  const accept = (password: string) => publicPost("invites/accept", { token, name: "Tester", password });
+  async function reset(password: string) {
+    await publicPost("reset/request", { email }).expect(200);
+    const link = await db.reset.findFirstOrThrow({ where: { userId, usedAt: null } });
+    return { token: linkToken("reset", link.id), password };
+  }
+  const first = await reset(randomBytes(20).toString("hex"));
+  const accepting = await raceOnAccount(userId, publicPost("reset/confirm", first), accept(f.password));
+  assert.deepEqual(accepting, [200, 401]);
+  assert.equal(await db.membership.count({ where: { userId, companyId: f.otherCompanyId } }), 0);
+  await accept(first.password).expect(200);
+
+  const login = await publicPost("login", { email, password: first.password }).expect(200);
+  const second = await reset(randomBytes(20).toString("hex"));
+  const switchCompany = publicPost("switch-company", { companyId: f.otherCompanyId })
+    .set("Cookie", login.headers["set-cookie"][0].split(";")[0])
+    .set("X-CSRF-Token", login.body.data.csrfToken);
+  assert.equal(await db.session.count({ where: { userId } }), 2);
+  const switching = await raceOnAccount(userId, publicPost("reset/confirm", second), switchCompany);
+  assert.deepEqual(switching, [200, 401]);
+  assert.equal(await db.session.count({ where: { userId } }), 0);
+  await f.other.get("/auth/me").expect(200);
+});
 
 test("sessions enforce origin, CSRF, expiration, switch scope and logout", async () => {
   const f = await fixture();

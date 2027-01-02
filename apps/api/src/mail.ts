@@ -4,7 +4,7 @@ import nodemailer from "nodemailer";
 import { z } from "zod";
 import type { Tx } from "./core.ts";
 import { db } from "./db.ts";
-import { origin, testing } from "./env.ts";
+import { origin, testing, training, hosted, publicLogin } from "./env.ts";
 
 export const subjects = {
   PAYMENT_CONFIRMED: ["Subscription payment confirmed", "Malipo ya huduma yamethibitishwa"],
@@ -27,7 +27,7 @@ export const subjects = {
 } as const;
 export type Kind = keyof typeof subjects;
 export function smtpConfig() {
-  if (testing) return null;
+  if (testing || training) return null;
   return mailConfig(process.env, origin);
 }
 
@@ -39,11 +39,11 @@ function usesGmail(env: NodeJS.ProcessEnv) {
 
 export function mailConfig(env: NodeJS.ProcessEnv, appOrigin: string) {
   if (env.NODE_ENV === "test") return null;
-  const preview = env.JENGAPRO_TARGET === "preview";
+  const hosted = env.JENGAPRO_TARGET === "preview" || env.JENGAPRO_TARGET === "public";
   try {
     const url = new URL(env.APP_URL || appOrigin);
     const local =
-      !preview &&
+      !hosted &&
       env.NODE_ENV !== "production" &&
       url.protocol === "http:" &&
       ["localhost", "127.0.0.1"].includes(url.hostname);
@@ -63,7 +63,7 @@ export function mailConfig(env: NodeJS.ProcessEnv, appOrigin: string) {
     if (![clientId, clientSecret, refreshToken].every((value) => /^[!-~]+$/.test(value))) return null;
     return { transport: "gmail" as const, user, clientId, clientSecret, refreshToken };
   }
-  if (preview || env.RESEND_API_KEY?.trim() || env.RESEND_FROM?.trim()) {
+  if (hosted || env.RESEND_API_KEY?.trim() || env.RESEND_FROM?.trim()) {
     const key = env.RESEND_API_KEY?.trim();
     const from = env.RESEND_FROM?.trim();
     if (!key || !/^[!-~]+$/.test(key) || !from || /[\r\n]/.test(from)) return null;
@@ -119,7 +119,7 @@ export function localLink(path: string, raw: string) {
 }
 export const configError = usesGmail(process.env)
   ? "Gmail API settings or application URL missing or invalid"
-  : process.env.JENGAPRO_TARGET === "preview" || process.env.RESEND_API_KEY || process.env.RESEND_FROM
+  : hosted || process.env.RESEND_API_KEY || process.env.RESEND_FROM
     ? "Resend settings or application URL missing or invalid"
     : "SMTP settings or application URL missing or invalid";
 export async function enqueue(
@@ -285,11 +285,15 @@ async function destination(row: EmailDelivery) {
     expiresAt: { gt: new Date() },
     tokenHash: createHash("sha256").update(raw).digest("hex"),
   };
-  const valid = reset
-    ? await db.reset.findFirst({
-        where: { ...where, userId: row.userId, user: { status: "ACTIVE", email: row.recipient } },
-      })
-    : row.companyId &&
+  if (reset) {
+    const link = await db.reset.findFirst({
+      where: { ...where, userId: row.userId, user: { status: "ACTIVE", email: row.recipient } },
+      select: { user: { select: { platform: true } } },
+    });
+    if (!link) return null;
+    return localLink(publicLogin && link.user.platform ? "platform/reset" : "reset", raw);
+  }
+  const valid = row.companyId &&
       (await db.invite.findFirst({
         where: {
           ...where,
@@ -299,7 +303,7 @@ async function destination(row: EmailDelivery) {
           company: { status: "ACTIVE" },
         },
       }));
-  return valid ? localLink(reset ? "reset" : "invite", raw) : null;
+  return valid ? localLink("invite", raw) : null;
 }
 async function deliver(row: EmailDelivery) {
   const config = smtpConfig();

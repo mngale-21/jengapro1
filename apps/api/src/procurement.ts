@@ -25,6 +25,11 @@ import {
 export const procurement = Router();
 const states = ["REQUESTED", "QUOTED", "VERIFIED", "APPROVED", "ORDERED", "DELIVERED"] as const;
 
+// Procurement has its own routes, but verification and decisions affect the budget.
+function canReviewFinance(c: Context) {
+  return (c.all || c.role === "ACCOUNTANT") && !c.disabledActions.includes("FINANCE");
+}
+
 async function selection(tx: Tx, c: Context, projectId: string) {
   requireRole(c, "PROCUREMENT_OFFICER", "ACCOUNTANT", "STOREKEEPER");
   if (c.role !== "STOREKEEPER" && !full(c, projectId)) missing();
@@ -83,13 +88,25 @@ procurement.get(
   route(async (tx, c, req) => {
     const q = listQuery.extend({ status: z.enum(states).optional() }).parse(req.query);
     const where = await selection(tx, c, q.projectId);
+    const finance = canReviewFinance(c);
+    const showQuotes = finance || c.role === "PROCUREMENT_OFFICER";
     const counts = await tx.procurementRequest.groupBy({ by: ["status"], where, _count: true });
     const quotations = await tx.supplierQuote.count({ where });
     const rows = await tx.procurementRequest.findMany({
       where: { ...where, status: q.status },
-      include: {
+      select: {
+        id: true,
+        version: true,
+        status: true,
+        shortage: true,
+        createdAt: true,
+        siteId: true,
+        selectedQuoteId: showQuotes,
+        checkNote: showQuotes,
+        decisionNote: showQuotes,
+        budgetLineId: finance,
         materialRequest: { select: { materialId: true, quantity: true, reason: true } },
-        quotes: c.role !== "STOREKEEPER" && {
+        quotes: showQuotes && {
           orderBy: { createdAt: "desc" },
           select: {
             id: true,
@@ -102,13 +119,12 @@ procurement.get(
           },
         },
         order: { select: { reference: true, deliveryDate: true } },
-        expense: { select: { status: true } },
+        expense: finance && { select: { status: true } },
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
       ...page(q),
     });
     const { materials, sites } = await catalog(tx, c.companyId, q.projectId, rows);
-    const finance = c.all || c.role === "ACCOUNTANT";
     return {
       counts: Object.fromEntries(counts.map((r) => [r.status, r._count])),
       quotations,
@@ -125,10 +141,13 @@ procurement.get(
         requested: row.materialRequest.quantity,
         reason: row.materialRequest.reason,
         quotes: row.quotes ?? [],
-        selectedQuoteId: row.selectedQuoteId,
         order: row.order,
         ...(finance && { budgetLineId: row.budgetLineId, payment: row.expense?.status }),
-        ...(c.role !== "STOREKEEPER" && { checkNote: row.checkNote, decisionNote: row.decisionNote }),
+        ...(showQuotes && {
+          selectedQuoteId: row.selectedQuoteId,
+          checkNote: row.checkNote,
+          decisionNote: row.decisionNote,
+        }),
       })),
     };
   }),
@@ -227,6 +246,7 @@ procurement.post(
   "/procurement/:id/verify",
   route(async (tx, c, req) => {
     if (c.role !== "ACCOUNTANT") fail(403, "ACCOUNTANT_REQUIRED");
+    if (!canReviewFinance(c)) fail(403, "PERMISSION_DISABLED");
     const input = versioned.extend({ quoteId: id, budgetLineId: id, reason: note }).parse(req.body);
     const r = await getRequest(tx, c, req.params.id);
     const where = transition(r, input.expectedVersion, "QUOTED", "VERIFIED");
@@ -265,6 +285,7 @@ for (const action of ["approve", "return"]) {
     "/procurement/:id/" + action,
     route(async (tx, c, req) => {
       if (!c.all) fail(403, "OWNER_REQUIRED");
+      if (!canReviewFinance(c)) fail(403, "PERMISSION_DISABLED");
       const input = versioned.extend({ reason: note }).parse(req.body);
       const r = await getRequest(tx, c, req.params.id);
       const where = transition(r, input.expectedVersion, "VERIFIED");
@@ -374,6 +395,7 @@ export async function procurementReport(
   to?: string,
 ): Promise<Table> {
   const where = await selection(tx, c, projectId);
+  const finance = canReviewFinance(c);
   const rows = await tx.procurementRequest.findMany({
     where: {
       ...where,
@@ -382,10 +404,14 @@ export async function procurementReport(
         lt: to ? new Date(Date.parse(to + "T00:00:00+03:00") + 86400000) : undefined,
       },
     },
-    include: {
+    select: {
+      siteId: true,
+      status: true,
+      shortage: true,
+      expenseId: finance,
       materialRequest: { select: { materialId: true } },
-      selectedQuote: { include: { supplier: { select: { name: true } } } },
-      order: true,
+      selectedQuote: { select: { supplier: { select: { name: true } }, quantity: true, amount: finance } },
+      order: { select: { reference: true } },
     },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     take: 5001,
@@ -393,15 +419,17 @@ export async function procurementReport(
   if (rows.length > 5000) fail(400, "REPORT_TOO_LARGE");
   const { materials, sites } = await catalog(tx, c.companyId, projectId, rows);
   const sw = lang === "sw";
+  const columns = sw
+    ? ["Eneo", "Nyenzo", "Upungufu", "Muuzaji", "Agizo", "Kiasi", "Hali"]
+    : ["Site", "Material", "Shortfall", "Supplier", "PO", "Quantity", "Status"];
+  if (finance) columns.push(sw ? "Imeidhinishwa (TZS)" : "Approved (TZS)");
   let approved = new D(0);
   return {
-    columns: sw
-      ? ["Eneo", "Nyenzo", "Upungufu", "Muuzaji", "Agizo", "Kiasi", "Hali", "Imeidhinishwa (TZS)"]
-      : ["Site", "Material", "Shortfall", "Supplier", "PO", "Quantity", "Status", "Approved (TZS)"],
+    columns,
     rows: rows.map((r) => {
       const material = materials.get(r.materialRequest.materialId) ?? missing();
       const quote = r.selectedQuote;
-      const amount = r.expenseId && quote ? quote.amount.toFixed(2) : null;
+      const amount = finance && r.expenseId && quote ? quote.amount.toFixed(2) : null;
       if (amount) approved = approved.plus(amount);
       return [
         sites.get(r.siteId) ?? missing(),
@@ -411,10 +439,10 @@ export async function procurementReport(
         r.order?.reference ?? null,
         quote?.quantity.toString() ?? null,
         r.status,
-        amount,
+        ...(finance ? [amount] : []),
       ];
     }),
-    totals: [sw ? "Jumla" : "Total", null, null, null, null, null, null, approved.toFixed(2)],
-    numeric: [2, 5, 7],
+    totals: finance ? [sw ? "Jumla" : "Total", null, null, null, null, null, null, approved.toFixed(2)] : [],
+    numeric: finance ? [2, 5, 7] : [2, 5],
   };
 }
